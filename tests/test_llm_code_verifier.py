@@ -28,6 +28,7 @@ from arxiv_to_code.llm_verifier import (
     run_static_code_linters,
     verify_generated_python_code,
 )
+from arxiv_to_code.models import SystemHardwareResources
 from arxiv_to_code.python_code_generator import synthesize_production_python_code
 
 
@@ -194,7 +195,20 @@ def test_parse_llm_verification_json_variants() -> None:
     assert parse_llm_verification_json("not valid json at all") is None
 
 
-def test_live_loopback_ollama_llm_verifier_pass_fail_and_fail_closed() -> None:
+def test_live_loopback_ollama_llm_verifier_pass_fail_and_fail_closed(monkeypatch) -> None:
+    high_ram_hw = SystemHardwareResources(
+        total_ram_gb=64.0,
+        free_ram_gb=32.0,
+        cpu_cores=16,
+        gpu_name="Quadro RTX 4000",
+        gpu_vram_total_gb=8.0,
+        gpu_vram_free_gb=7.0,
+        free_disk_gb=500.0,
+        gpu_count=1,
+    )
+    monkeypatch.setattr("arxiv_to_code.llm_verifier.detect_live_hardware", lambda **kwargs: high_ram_hw)
+    monkeypatch.setattr("arxiv_to_code.dynarot.detect_live_hardware", lambda **kwargs: high_ram_hw)
+
     paper = fetch_paper_by_id("2603.02277")
     assert paper is not None
     extractions, _ = extract_grounded_breakouts(paper)

@@ -52,6 +52,7 @@ from .dynarot import (
     size_glm_by_hardware,
 )
 from .evolve_engine import EVOLVE_END_MARKER, EVOLVE_START_MARKER, evaluate_python_candidate
+from .formal_papers_verifier import verify_generated_code_with_formal_papers
 from .langextract_engine import normalize_arxiv_id
 from .models import DynaRotRoutingDecision
 
@@ -123,6 +124,13 @@ class CodeVerificationReport:
             f"Zero Dangerous Calls=`{det.get('zero_dangerous_calls')}`, "
             f"Zero Mock Indicators=`{det.get('zero_mock_single_token_indicators')}`",
         ]
+        if isinstance(det.get("formal_papers_verification"), dict):
+            fp = det["formal_papers_verification"]
+            lines.append(
+                f"- **Formal-Papers Lean 4 Gate**: Passed=`{fp.get('passed')}` | "
+                f"KernelVerified=`{fp.get('lean_kernel_verified')}` | "
+                f"ASTCoupled=`{fp.get('companion_spec', {}).get('ast_coupling_passed')}`"
+            )
         if self.llm_verified:
             lines.extend(
                 [
@@ -1346,15 +1354,22 @@ def verify_generated_python_code(
     dynarot_decision: Optional[DynaRotRoutingDecision] = None,
     timeout_sec: float = 120.0,
     enable_llm: bool = True,
+    verify_lean: bool = False,
+    formal_papers_dir: Optional[Path | str] = None,
+    lean_spec_dir: Optional[Path] = None,
+    period_dir: Optional[Path | str] = None,
+    check_remote_period: bool = False,
 ) -> CodeVerificationReport:
     """
     Verifies generated or evolved Python code using:
       1. Deterministic AST, security invariant, anti-mock, and live runtime test verification.
-      2. Open-weight LLM-as-a-Judge auditing via local Ollama (selected by ModelFusion DynaRot)
+      2. Optional sequential Lean 4 / `google-deepmind/formal-papers` specification verification
+         (`verify_lean=True`, executed strictly AFTER Layer-1 ThreadPoolExecutor closes).
+      3. Open-weight LLM-as-a-Judge auditing via local Ollama (selected by ModelFusion DynaRot)
          or Gemini REST API when explicitly requested.
 
     Fail-closed guarantee: An LLM verdict can NEVER override a failing deterministic AST,
-    security, or unit-test gate.
+    security, unit-test, or requested Lean specification gate.
     """
     t0 = time.perf_counter()
     clean_id = normalize_arxiv_id(str(paper.get("arxiv_id", "custom"))) or "custom"
@@ -1366,6 +1381,29 @@ def verify_generated_python_code(
         source_code=source_code,
         arxiv_id=clean_id,
     )
+
+    # Layer 1b (Strictly Sequential Post-Pool): Formal-Papers + Companion Lean 4 Gate
+    if verify_lean:
+        fp_res = verify_generated_code_with_formal_papers(
+            source_code=source_code,
+            arxiv_id=clean_id,
+            extractions=extractions,
+            lean_spec_dir=lean_spec_dir,
+            formal_papers_dir=formal_papers_dir,
+            period_dir=period_dir,
+            check_remote_period=check_remote_period,
+        )
+        det_checks["formal_papers_verification"] = fp_res
+        det_checks["formal_papers_passed"] = bool(fp_res.get("passed"))
+        if not fp_res.get("passed"):
+            det_checks["static_findings"].append(
+                {
+                    "severity": "HIGH",
+                    "category": "formal_verification",
+                    "message": "Formal-Papers / Companion Lean 4 verification gate failed.",
+                    "recommendation": "Inspect AST parameter coupling, source options, and Lean build output.",
+                }
+            )
 
     if dynarot_decision is None:
         dynarot_decision = DynaRotModelRouter(endpoint=endpoint).route(
@@ -1508,6 +1546,7 @@ def verify_generated_python_code(
         or (not det_checks.get("mypy_passed", True))
         or (not det_checks.get("fuzz_passed", True))
         or (not det_checks.get("pytest_passed", True))
+        or (not det_checks.get("formal_papers_passed", True))
         or (det_checks["runtime_error"] is not None)
         or (det_checks["runtime_tests_passed"] < det_checks["runtime_tests_total"])
     )

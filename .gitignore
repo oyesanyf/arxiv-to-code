@@ -20,6 +20,9 @@ wheels/
 *.egg
 .pytest_cache/
 .pytest_tmp/
+.lake/
+*.olean*
+*.ilean
 .coverage
 htmlcov/
 .env

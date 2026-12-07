@@ -46,8 +46,12 @@ if ($uncommitted) {
 Write-Host "Pushing $branchName to origin..." -ForegroundColor Cyan
 git push -u origin $branchName
 
-$pythonExe = if (Test-Path "C:\Users\oyesanyf\AppData\Local\Programs\Python\Python312\python.exe") {
-    "C:\Users\oyesanyf\AppData\Local\Programs\Python\Python312\python.exe"
+$pythonExe = if (Get-Command python -ErrorAction SilentlyContinue) {
+    (Get-Command python -ErrorAction SilentlyContinue).Source
+} elseif (Get-Command py -ErrorAction SilentlyContinue) {
+    "py"
+} elseif (Test-Path "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe") {
+    "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe"
 } else {
     "python"
 }

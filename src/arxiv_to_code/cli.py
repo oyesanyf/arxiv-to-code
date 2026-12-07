@@ -31,6 +31,7 @@ from .code_repair import auto_repair_generated_code
 from .dream_rsi_engine import run_dream_rsi_rl_optimization
 from .dynarot import DynaRotModelRouter, size_models_by_available_memory
 from .evolve_engine import evaluate_python_candidate, run_combined_shinka_openevolve
+from .formal_papers_verifier import verify_generated_code_with_formal_papers
 from .langextract_engine import (
     audit_defense_coverage_multi_target,
     compute_article_rank,
@@ -40,6 +41,7 @@ from .langextract_engine import (
     generate_interactive_html,
     search_and_rank_articles,
 )
+from .lean_provisioner import DEFAULT_LEAN_TOOLCHAIN, ensure_lean_installed
 from .llm_verifier import verify_generated_python_code
 from .mcp_server import arxiv_to_code_status, main as run_mcp_server
 from .ollama_provisioner import (
@@ -153,6 +155,9 @@ def normalize_cli_argv(argv: Optional[List[str]]) -> List[str]:
         "--provision": "--install-models",
         "--install-ollama": "--install-models",
         "--pull-models": "--install-models",
+        "--provision-lean": "--install-lean",
+        "--lean-install": "--install-lean",
+        "--formal-paper": "--formal-papers",
         "--dream-rsi": "--rl",
         "--dreamrsi": "--rl",
         "--use-rl": "--rl",
@@ -547,6 +552,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=3,
         help="Maximum auto-repair retry attempts when --auto-repair is enabled (default: 3)",
     )
+    g_codegen.add_argument(
+        "--formal-papers",
+        action="store_true",
+        help=(
+            "Run full google-deepmind/formal-papers grounding, 42-period-repo routing, companion "
+            "Lean 4 spec synthesis with 1-to-1 AST coupling, and kernel verification sequentially"
+        ),
+    )
+    g_codegen.add_argument(
+        "--formal-papers-dir",
+        type=str,
+        default=None,
+        help="Optional path to local google-deepmind/formal-papers checkout/submodule",
+    )
+    g_codegen.add_argument(
+        "--formal-papers-period-dir",
+        type=str,
+        default=None,
+        help="Optional path to local formal-papers-<period> checkout for existing paper checks",
+    )
 
     g_dynarot = parser.add_argument_group("4. ModelFusion DynaRot Hardware Sizing & Auto-Provisioning")
     g_dynarot.add_argument(
@@ -567,6 +592,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "resource-fitted open-weight panel models (e.g., `glm4:9b` + `deepseek-r1:7b`), and "
             "pull them via streaming `/api/pull` with live tqdm byte progress"
         ),
+    )
+    g_dynarot.add_argument(
+        "--install-lean",
+        "--provision-lean",
+        dest="install_lean",
+        action="store_true",
+        help=(
+            "Non-interactively provision Lean 4 via `elan` into ~/.elan without modifying "
+            "Windows Registry or persistent user/system PATH, and verify elan/lean/lake versions"
+        ),
+    )
+    g_dynarot.add_argument(
+        "--lean-toolchain",
+        type=str,
+        default=DEFAULT_LEAN_TOOLCHAIN,
+        help=f"Lean toolchain version for --install-lean (default: {DEFAULT_LEAN_TOOLCHAIN})",
     )
     g_dynarot.add_argument(
         "--auto-provision",
@@ -716,12 +757,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mcp-tools",
         dest="list_tools",
         action="store_true",
-        help="Print JSON catalog of all 10 registered Universal MCP Server tools and exit",
+        help="Print JSON catalog of all 11 registered Universal MCP Server tools and exit",
     )
     g_swarm.add_argument(
         "--mcp",
         action="store_true",
-        help="Start the ArXiv-to-Code Universal MCP Server over stdio JSON-RPC 2.0 (10 Tools)",
+        help="Start the ArXiv-to-Code Universal MCP Server over stdio JSON-RPC 2.0 (11 Tools)",
     )
     g_swarm.add_argument(
         "--test",
@@ -734,6 +775,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run the full Pytest unit and integration test suite (tests/)",
     )
     return parser
+
+
+def _find_python_project_root() -> Path:
+    here = Path(__file__).resolve()
+    for anc in here.parents:
+        if (anc / "pyproject.toml").is_file() and (anc / "tests").is_dir():
+            return anc
+    return here.parent.parent.parent
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -754,11 +803,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.pytest:
-        repo_root = Path(__file__).resolve().parent.parent.parent
+        import tempfile
+
+        repo_root = _find_python_project_root()
+        basetemp_dir = Path(tempfile.gettempdir()) / "arxiv_to_code_pytest"
         env = dict(os.environ)
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-v", "--basetemp", str(repo_root / ".pytest_tmp"), str(repo_root / "tests")],
+            [sys.executable, "-m", "pytest", "-v", "--basetemp", str(basetemp_dir), str(repo_root / "tests")],
             cwd=str(repo_root),
             env=env,
         )
@@ -793,6 +845,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             and not is_ci_or_pytest_environment()
         )
     )
+
+    if args.install_lean:
+        print("================================================================================", flush=True)
+        print("[LEAN 4 PROVISIONER] NON-INTERACTIVE ELAN / LEAN / LAKE PROVISIONING", flush=True)
+        print("================================================================================", flush=True)
+        lean_prov = ensure_lean_installed(toolchain=args.lean_toolchain, auto_install=True)
+        print(json.dumps(lean_prov, indent=2), flush=True)
+        has_lean_downstream = bool(
+            args.install_models
+            or args.arxiv_id
+            or args.extract_doc
+            or args.evolve
+            or args.use_rl
+            or args.dynarot
+            or args.audit
+            or args.langgraph
+            or args.generate
+            or args.verify_llm
+            or args.verify_panel
+            or args.auto_repair
+            or args.formal_papers
+            or args.langextract_llm
+        )
+        if not has_lean_downstream:
+            return 0 if lean_prov.get("installed") else 1
 
     if args.install_models:
         print("================================================================================", flush=True)
@@ -1247,6 +1324,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                             model_id=args.verify_model,
                             dynarot_decision=dynarot_decision,
                             enable_llm=True,
+                            verify_lean=bool(args.formal_papers),
+                            formal_papers_dir=args.formal_papers_dir,
+                            lean_spec_dir=(paper_paths["paper_dir"] / "lean_spec") if args.formal_papers else None,
+                            period_dir=args.formal_papers_period_dir,
                         )
                         verification_report = ver_obj.to_dict()
 
@@ -1342,6 +1423,72 @@ def main(argv: Optional[List[str]] = None) -> int:
                             flush=True,
                         )
 
+            formal_papers_report = None
+            if args.formal_papers:
+                if (
+                    verification_report is not None
+                    and isinstance(verification_report.get("deterministic_checks", {}).get("formal_papers_verification"), dict)
+                ):
+                    formal_papers_report = verification_report["deterministic_checks"]["formal_papers_verification"]
+                else:
+                    fp_candidates: List[tuple] = [
+                        (0.0, code_bundle["production_python_code"]),
+                    ]
+                    if evo_report is not None:
+                        fp_candidates.append(
+                            (
+                                float(evo_report["champion_metrics"]["total_fitness"]),
+                                evo_report["champion_candidate"]["source_code"],
+                            )
+                        )
+                    if rl_report is not None:
+                        fp_candidates.append(
+                            (
+                                float(rl_report["champion_metrics"]["total_fitness"]),
+                                rl_report["champion_candidate"]["source_code"],
+                            )
+                        )
+                    if repaired_code_to_save:
+                        fp_candidates.append((1000.0, repaired_code_to_save))
+                    _, fp_target_code = max(fp_candidates, key=lambda x: x[0])
+                    with spinner(
+                        f"Verifying arXiv:{code_bundle['clean_arxiv_id']} via formal-papers + Lean 4",
+                        enabled=show_ui,
+                    ):
+                        formal_papers_report = verify_generated_code_with_formal_papers(
+                            source_code=fp_target_code,
+                            arxiv_id=code_bundle["clean_arxiv_id"],
+                            extractions=item["extractions"],
+                            lean_spec_dir=paper_paths["paper_dir"] / "lean_spec",
+                            formal_papers_dir=args.formal_papers_dir,
+                            period_dir=args.formal_papers_period_dir,
+                        )
+                print("\n================================================================================", flush=True)
+                print(
+                    f"[FORMAL-PAPERS LEAN 4 VERIFIER] arXiv:{code_bundle['clean_arxiv_id']} | "
+                    f"Passed={formal_papers_report.get('passed')} | "
+                    f"KernelVerified={formal_papers_report.get('lean_kernel_verified')}",
+                    flush=True,
+                )
+                print("================================================================================", flush=True)
+                print(
+                    f"  Hub Root              : {formal_papers_report.get('formal_papers_root') or 'standalone_spec_only'}",
+                    flush=True,
+                )
+                print(
+                    f"  Period Route          : {formal_papers_report.get('period_registry', {}).get('route', {}).get('target_repo', '')}/"
+                    f"{formal_papers_report.get('period_registry', {}).get('route', {}).get('subdir', '')}",
+                    flush=True,
+                )
+                print(
+                    f"  1-to-1 AST Coupling   : {formal_papers_report.get('companion_spec', {}).get('ast_coupling_passed')}",
+                    flush=True,
+                )
+                print(
+                    f"  Lean 4 Build          : {formal_papers_report.get('lean_build', {})}",
+                    flush=True,
+                )
+
             # Build AnnotatedDocument for LangExtract JSONL + HTML persistence inside organized paper folder
             _, item_doc = extract_grounded_breakouts(item, use_llm_extract=False)
             with spinner(f"Organizing generated artifacts in '{paper_paths['paper_dir']}'", enabled=show_ui):
@@ -1356,6 +1503,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     verification_report=verification_report,
                     rl_report=rl_report,
                     repaired_code=repaired_code_to_save,
+                    formal_papers_report=formal_papers_report,
                 )
 
             print("\n  [ORGANIZED OUTPUT ARTIFACTS]", flush=True)
@@ -1376,6 +1524,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"    Repaired Module    : {saved_artifacts['repaired_module']}", flush=True)
             if saved_artifacts.get("verification_report"):
                 print(f"    Verification Report: {saved_artifacts['verification_report']}", flush=True)
+            if saved_artifacts.get("formal_papers_report"):
+                print(f"    Formal-Papers Rep  : {saved_artifacts['formal_papers_report']}", flush=True)
+            if saved_artifacts.get("lean_spec_dir"):
+                print(f"    Lean 4 Spec Dir    : {saved_artifacts['lean_spec_dir']}", flush=True)
             print(f"    Workspace Index    : {saved_artifacts['index_md']}", flush=True)
             print(f"    Workspace Manifest : {saved_artifacts['manifest_json']}", flush=True)
 

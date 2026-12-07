@@ -94,8 +94,21 @@ def test_detect_ollama_and_dry_run_install_safety() -> None:
         assert "install_command" in info
 
 
-def test_live_loopback_ndjson_streaming_pull_and_dynamic_provisioning() -> None:
+def test_live_loopback_ndjson_streaming_pull_and_dynamic_provisioning(monkeypatch) -> None:
     """Spins up a real local HTTP server speaking Ollama's /api/tags + streaming NDJSON /api/pull."""
+    monkeypatch.setattr(
+        "arxiv_to_code.ollama_provisioner.detect_live_hardware",
+        lambda **kwargs: SystemHardwareResources(
+            total_ram_gb=float(kwargs.get("override_free_ram_gb") or 180.0),
+            free_ram_gb=float(kwargs.get("override_free_ram_gb") or 180.0),
+            cpu_cores=16,
+            gpu_name="Quadro RTX 4000",
+            gpu_vram_total_gb=8.0,
+            gpu_vram_free_gb=float(kwargs.get("override_free_vram_mb") or 7000.0) / 1024.0,
+            free_disk_gb=float(kwargs.get("override_free_disk_gb") or 500.0),
+            gpu_count=1,
+        ),
+    )
     state: Dict[str, Any] = {
         "installed": ["hf.co/ggml-org/Bespoke-Nimble-9B-v3-GGUF:Q4_K_M"],
         "pulled_requests": [],

@@ -23,6 +23,11 @@ from .code_repair import auto_repair_generated_code as _auto_repair_generated_co
 from .dream_rsi_engine import run_dream_rsi_rl_optimization as _run_dream_rsi_rl_impl
 from .dynarot import DynaRotModelRouter
 from .evolve_engine import run_combined_shinka_openevolve
+from .formal_papers_verifier import (
+    FormalPapersHubIndex,
+    resolve_formal_papers_root,
+    verify_generated_code_with_formal_papers,
+)
 from .langextract_engine import (
     CODEBASE_IMPLEMENTED_PAPERS,
     arxiv,
@@ -35,6 +40,13 @@ from .langextract_engine import (
     lx,
     normalize_arxiv_id,
     search_and_rank_articles,
+)
+from .lean_provisioner import (
+    DEFAULT_LEAN_TOOLCHAIN,
+    ensure_formal_papers_repo,
+    ensure_lean_installed,
+    get_lean_versions,
+    hydrate_formal_papers_cache,
 )
 from .llm_verifier import verify_generated_python_code as _verify_generated_python_code_impl
 from .ollama_provisioner import (
@@ -135,6 +147,8 @@ async def arxiv_to_code_status() -> str:
                 "defense_countermeasure",
             ],
             "codebase_implemented_papers": CODEBASE_IMPLEMENTED_PAPERS,
+            "lean_toolchain": get_lean_versions(),
+            "formal_papers_hub": FormalPapersHubIndex().inventory_summary(),
         },
         indent=2,
     )
@@ -587,6 +601,8 @@ async def verify_generated_python_code(
     auto_provision: bool = False,
     auto_repair: bool = False,
     max_repair_attempts: int = 3,
+    verify_lean: bool = False,
+    formal_papers_dir: str = "",
 ) -> str:
     """
     Verifies generated or evolved Python code against the arXiv paper's grounded spans,
@@ -640,8 +656,17 @@ async def verify_generated_python_code(
                 code_stage=code_stage,
                 model_id=verify_model.strip() or None,
                 enable_llm=bool(enable_llm),
+                verify_lean=bool(verify_lean),
+                formal_papers_dir=formal_papers_dir.strip() or None,
             )
         payload = report.to_dict()
+        if verify_lean and use_panel:
+            payload["formal_papers_verification"] = verify_generated_code_with_formal_papers(
+                source_code=python_source_code,
+                arxiv_id=clean_id,
+                extractions=extractions,
+                formal_papers_dir=formal_papers_dir.strip() or None,
+            )
         if auto_repair:
             repair_res = _auto_repair_generated_code_impl(
                 source_code=python_source_code,
@@ -715,19 +740,75 @@ async def optimize_code_with_dream_rsi_rl(
         return json.dumps({"error": str(exc), "arxiv_id": arxiv_id}, indent=2)
 
 
+# =============================================================================
+# Tool 11: provision_lean_and_formal_papers
+# =============================================================================
+
+@server.tool()
+async def provision_lean_and_formal_papers(
+    toolchain: str = DEFAULT_LEAN_TOOLCHAIN,
+    auto_install_lean: bool = True,
+    formal_papers_dir: str = "",
+    auto_clone_formal_papers: bool = False,
+    hydrate_cache: bool = False,
+    repo_slug: str = "google-deepmind/formal-papers",
+) -> str:
+    """
+    Non-interactively provisions Lean 4 (`elan`, `lean`, `lake`) without modifying Windows
+    Registry or persistent PATH, checks/initializes `google-deepmind/formal-papers`, and
+    optionally hydrates prebuilt `.olean` caches sequentially under low-RAM bounds.
+    """
+    try:
+        lean_res = ensure_lean_installed(toolchain=toolchain, auto_install=bool(auto_install_lean))
+        resolved_fp = resolve_formal_papers_root(formal_papers_dir.strip() or None)
+        if resolved_fp is None and auto_clone_formal_papers:
+            fp_res = ensure_formal_papers_repo(
+                target_dir=Path(formal_papers_dir) if formal_papers_dir.strip() else None,
+                auto_clone=True,
+            )
+            if fp_res.get("available"):
+                resolved_fp = Path(fp_res["path"])
+        else:
+            fp_res = {
+                "available": resolved_fp is not None,
+                "path": str(resolved_fp) if resolved_fp else None,
+                "action": "already_present" if resolved_fp else "not_found",
+            }
+        cache_res = (
+            hydrate_formal_papers_cache(
+                package_root=resolved_fp,
+                formal_papers_root=resolved_fp,
+                repo_slug=repo_slug,
+            )
+            if hydrate_cache and resolved_fp is not None
+            else {"hydrated": False, "skipped": not hydrate_cache}
+        )
+        return json.dumps(
+            {
+                "lean_provisioning": lean_res,
+                "formal_papers_repo": fp_res,
+                "formal_papers_hub": FormalPapersHubIndex(resolved_fp).inventory_summary(),
+                "cache_hydration": cache_res,
+            },
+            indent=2,
+        )
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, indent=2)
+
+
 def build_mcp_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arxiv-to-code-mcp",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "ArXiv-to-Code Universal MCP Server (stdio JSON-RPC 2.0)\n"
-            "Exposes 10 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
+            "Exposes 11 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
             "grounding, Paper-to-Python code synthesis, ModelFusion DynaRot hardware-aware routing,\n"
             "combined ShinkaEvolve + OpenEvolve evolutionary search, Dream-RSI RL optimization,\n"
-            "and LLM/Panel code verification."
+            "LLM/Panel code verification, and Lean 4 / google-deepmind/formal-papers validation."
         ),
         epilog=(
-            "Registered MCP Tools (10 Tools):\n"
+            "Registered MCP Tools (11 Tools):\n"
             "  1. arxiv_to_code_status              : Health, versions, active DynaRot tier & ranking weights\n"
             "  2. dynarot_hardware_route_and_install: Live free RAM/VRAM probe, Pareto knee-point & ollama pull\n"
             "  3. search_and_rank_arxiv_papers      : Search arXiv, 3-class LangExtract grounding & Python codegen\n"
@@ -738,12 +819,13 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
             "  8. run_langgraph_arxiv_to_code_swarm : Execute 4-Arm HMAC-SHA256 signed StateGraph Research Swarm\n"
             "  9. verify_generated_python_code      : Verify generated Python code via Deterministic Gate + LLM/Panel\n"
             " 10. optimize_code_with_dream_rsi_rl   : Dream-RSI RL (Evolving Replay Worlds + Offline Dreaming + 95% CI)\n"
+            " 11. provision_lean_and_formal_papers  : Non-interactive Lean 4 (`elan`) & `formal-papers` setup/cache\n"
         ),
     )
     parser.add_argument(
         "--list-tools",
         action="store_true",
-        help="Print JSON catalog of all 10 registered MCP tools and exit",
+        help="Print JSON catalog of all 11 registered MCP tools and exit",
     )
     parser.add_argument(
         "-V",
@@ -770,12 +852,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             {"name": "run_langgraph_arxiv_to_code_swarm", "description": run_langgraph_arxiv_to_code_swarm.__doc__.strip()},
             {"name": "verify_generated_python_code", "description": verify_generated_python_code.__doc__.strip()},
             {"name": "optimize_code_with_dream_rsi_rl", "description": optimize_code_with_dream_rsi_rl.__doc__.strip()},
+            {"name": "provision_lean_and_formal_papers", "description": provision_lean_and_formal_papers.__doc__.strip()},
         ]
-        print(json.dumps({"server": "arxiv-to-code", "total_tools": 10, "tools": tools_catalog}, indent=2))
+        print(json.dumps({"server": "arxiv-to-code", "total_tools": 11, "tools": tools_catalog}, indent=2))
         return
 
     sys.stderr.write(
-        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI RL + Panel Verifier MCP Server on stdio (10 Tools Registered)...\n"
+        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI RL + Panel + Lean Verifier MCP Server on stdio (11 Tools Registered)...\n"
     )
     sys.stderr.flush()
     server.run(transport="stdio")

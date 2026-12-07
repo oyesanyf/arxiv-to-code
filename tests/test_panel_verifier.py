@@ -190,7 +190,11 @@ def test_panel_assembly_multi_model_multi_sample_and_think_parsing() -> None:
     assert parsed_j["consensus"] == ["HMAC verified"]
 
 
-def test_live_loopback_3_model_panel_unanimous_minority_veto_and_fail_closed() -> None:
+def test_live_loopback_3_model_panel_unanimous_minority_veto_and_fail_closed(monkeypatch) -> None:
+    high_ram_hw = _hw(32.0, 24.0, "RTX 4090")
+    monkeypatch.setattr("arxiv_to_code.panel_verifier.detect_live_hardware", lambda **kwargs: high_ram_hw)
+    monkeypatch.setattr("arxiv_to_code.dynarot.detect_live_hardware", lambda **kwargs: high_ram_hw)
+
     paper = fetch_paper_by_id("2608.15888")
     assert paper is not None
     extractions, _ = extract_grounded_breakouts(paper)

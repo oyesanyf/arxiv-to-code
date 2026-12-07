@@ -39,7 +39,7 @@ def test_flag_01_help_and_version(capsys) -> None:
     assert exc_help.value.code == 0
     out_help = capsys.readouterr().out
     assert "arixv_to_code.py" in out_help
-    assert "--search QUERY" in out_help
+    assert "--search QUERY" in out_help or "--query QUERY" in out_help
     assert "--evolves, --evolve, --evoves" in out_help
 
     with pytest.raises(SystemExit) as exc_ver:
@@ -225,10 +225,11 @@ def test_flag_09_audit_and_langgraph_and_status_and_list_tools(capsys) -> None:
     # --list-tools
     assert cli_main(["--list-tools"]) == 0
     out_tools = json.loads(capsys.readouterr().out)
-    assert out_tools["total_tools"] == 10
+    assert out_tools["total_tools"] == 11
     tool_names = {t["name"] for t in out_tools["tools"]}
     assert "verify_generated_python_code" in tool_names
     assert "optimize_code_with_dream_rsi_rl" in tool_names
+    assert "provision_lean_and_formal_papers" in tool_names
 
 
 def test_flag_10_self_test_flag() -> None:

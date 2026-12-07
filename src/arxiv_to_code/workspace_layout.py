@@ -89,6 +89,7 @@ def write_organized_paper_artifacts(
     verification_report: Optional[Dict[str, Any]] = None,
     rl_report: Optional[Dict[str, Any]] = None,
     repaired_code: Optional[str] = None,
+    formal_papers_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Writes all organized paper artifacts (`src/`, `eval/`, `evolved/`, `metadata.json`,
@@ -187,6 +188,18 @@ def write_organized_paper_artifacts(
         ver_json_path.write_text(json.dumps(verification_report, indent=2), encoding="utf-8")
         verification_report_path_str = str(ver_json_path)
 
+    formal_papers_report_path_str = ""
+    lean_spec_path_str = ""
+    if (paper_dir / "lean_spec").is_dir():
+        lean_spec_path_str = str(paper_dir / "lean_spec")
+    if formal_papers_report is not None:
+        fp_json_path = paper_dir / "formal_papers_report.json"
+        fp_json_path.write_text(json.dumps(formal_papers_report, indent=2), encoding="utf-8")
+        formal_papers_report_path_str = str(fp_json_path)
+        comp_root = (formal_papers_report.get("companion_spec") or {}).get("spec_root", "")
+        if comp_root and Path(comp_root).is_dir():
+            lean_spec_path_str = str(comp_root)
+
     # 4. Save metadata.json
     metadata_payload = {
         "arxiv_id": paper.get("arxiv_id", clean_id),
@@ -239,7 +252,20 @@ def write_organized_paper_artifacts(
             "rl_trace_pool": rl_trace_pool_path_str,
             "verification_report": verification_report_path_str,
             "repaired_module": repaired_module_path_str,
+            "formal_papers_report": formal_papers_report_path_str,
+            "lean_spec_dir": lean_spec_path_str,
         },
+        "formal_papers_summary": (
+            {
+                "passed": formal_papers_report.get("passed"),
+                "lean_kernel_verified": formal_papers_report.get("lean_kernel_verified"),
+                "ast_coupling_passed": (formal_papers_report.get("companion_spec") or {}).get("ast_coupling_passed"),
+                "period_repo": (formal_papers_report.get("period_registry") or {}).get("route", {}).get("target_repo", ""),
+                "exists_in_period_repo": (formal_papers_report.get("period_registry") or {}).get("exists_in_period_repo", False),
+            }
+            if formal_papers_report is not None
+            else {}
+        ),
         "generated_at_epoch": round(time.time(), 2),
     }
     metadata_path = paper_dir / "metadata.json"
@@ -347,6 +373,16 @@ def write_organized_paper_artifacts(
             else ""
         )
         + (
+            "- [`formal_papers_report.json`](formal_papers_report.json) — `google-deepmind/formal-papers` grounding, period routing & Lean 4 verification report\n"
+            if formal_papers_report_path_str
+            else ""
+        )
+        + (
+            "- [`lean_spec/`](lean_spec/lakefile.toml) — Companion Lean 4.36.0 specification coupled 1-to-1 to Python AST\n"
+            if lean_spec_path_str
+            else ""
+        )
+        + (
             f"- [`evolved/champion_arxiv_{id_slug}.py`](evolved/champion_arxiv_{id_slug}.py) — Evolved champion Python module\n"
             "- [`evolved/evolution_report.json`](evolved/evolution_report.json) — Full ShinkaEvolve + OpenEvolve metrics\n"
             if evolution_report is not None
@@ -425,6 +461,13 @@ def write_organized_paper_artifacts(
         "repaired_module": (
             f"{rel_folder}/verified/repaired_arxiv_{id_slug}.py" if repaired_module_path_str else ""
         ),
+        "formal_papers_verified": bool(formal_papers_report.get("passed")) if formal_papers_report else False,
+        "formal_papers_report": (
+            f"{rel_folder}/formal_papers_report.json" if formal_papers_report_path_str else ""
+        ),
+        "lean_spec_dir": (
+            f"{rel_folder}/lean_spec" if lean_spec_path_str else ""
+        ),
         "updated_at": round(time.time(), 2),
     }
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -490,6 +533,8 @@ def write_organized_paper_artifacts(
         "rl_trace_pool": rl_trace_pool_path_str,
         "verification_report": verification_report_path_str,
         "repaired_module": repaired_module_path_str,
+        "formal_papers_report": formal_papers_report_path_str,
+        "lean_spec_dir": lean_spec_path_str,
         "manifest_json": str(manifest_path),
         "index_md": str(index_path),
     }

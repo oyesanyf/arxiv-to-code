@@ -31,6 +31,7 @@ from arxiv_to_code.llm_verifier import (
     verify_generated_python_code,
 )
 from arxiv_to_code.mcp_server import verify_generated_python_code as mcp_verify_tool
+from arxiv_to_code.models import SystemHardwareResources
 from arxiv_to_code.python_code_generator import synthesize_production_python_code
 
 
@@ -285,7 +286,21 @@ def test_auto_repair_deterministic_structural_patcher_heals_multi_defect_module_
     assert repair_res.repair_history[-1].accepted is True
 
 
-def test_auto_repair_live_loopback_ollama_heals_mypy_error_and_rejects_regression() -> None:
+def test_auto_repair_live_loopback_ollama_heals_mypy_error_and_rejects_regression(monkeypatch) -> None:
+    high_ram_hw = SystemHardwareResources(
+        total_ram_gb=64.0,
+        free_ram_gb=32.0,
+        cpu_cores=16,
+        gpu_name="Quadro RTX 4000",
+        gpu_vram_total_gb=8.0,
+        gpu_vram_free_gb=7.0,
+        free_disk_gb=500.0,
+        gpu_count=1,
+    )
+    monkeypatch.setattr("arxiv_to_code.code_repair.detect_live_hardware", lambda **kwargs: high_ram_hw)
+    monkeypatch.setattr("arxiv_to_code.llm_verifier.detect_live_hardware", lambda **kwargs: high_ram_hw)
+    monkeypatch.setattr("arxiv_to_code.dynarot.detect_live_hardware", lambda **kwargs: high_ram_hw)
+
     paper, extractions, clean_code = _build_base_2608_module()
 
     # Introduce a subtle mypy --strict type error that requires semantic code repair

@@ -28,8 +28,10 @@ def test_cli_and_mcp_help_documentation(capsys) -> None:
     assert "4. ModelFusion DynaRot Hardware Sizing" in cli_help
     assert "5. Combined ShinkaEvolve + OpenEvolve Evolutionary Search" in cli_help
     assert "--evolves, --evolve, --evoves" in cli_help
-    assert "--search QUERY, --searct QUERY" in cli_help
+    assert "--search QUERY, --searct QUERY" in cli_help or "--search, --searct, --seach, --query QUERY" in cli_help
     assert "--install-models" in cli_help
+    assert "--install-lean" in cli_help
+    assert "--formal-papers" in cli_help
 
     mcp_help = build_mcp_arg_parser().format_help()
     assert "arxiv_to_code_status" in mcp_help
@@ -39,7 +41,7 @@ def test_cli_and_mcp_help_documentation(capsys) -> None:
     mcp_main(["--list-tools"])
     captured = capsys.readouterr().out
     catalog = json.loads(captured)
-    assert catalog["total_tools"] == 10
+    assert catalog["total_tools"] == 11
 
 
 def test_cli_flags_evolve_and_dynarot(tmp_path: Path) -> None:
