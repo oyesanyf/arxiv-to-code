@@ -7,10 +7,13 @@ Envelope, Fast-Screen Auto-Repair, Dream-RSI, and Prompt-Fencing hardening in
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import math
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 import pytest
@@ -293,7 +296,7 @@ def test_auto_repair_fast_screens_layer1_so_layer2_runs_at_most_once_per_attempt
         srv.shutdown()
 
 
-def test_synthesizer_metadata_escaping_crypto_binding_and_lru_bounds() -> None:
+def test_synthesizer_metadata_escaping_crypto_binding_and_lru_bounds(tmp_path: Path) -> None:
     hostile_paper = {
         "arxiv_id": "2608.15888",
         "title": 'Adversarial """ Triple Quote\nimport os\nos.system("pwn")',
@@ -314,10 +317,18 @@ def test_synthesizer_metadata_escaping_crypto_binding_and_lru_bounds() -> None:
     assert det["pytest_passed"] is True
     assert det["deterministic_score"] == 100.0
 
-    # Execute generated module in isolated namespace to assert cryptographic & LRU invariants directly
-    ns: Dict[str, Any] = {}
-    exec(compile(code, "<crypto_test>", "exec"), ns)
-    eng_cls = ns["ArxivAlgorithmEngine_2608_15888"]
+    # Load generated module via importlib.util in isolated tmp_path to assert crypto & LRU invariants
+    mod_file = tmp_path / "gen_crypto_mod.py"
+    mod_file.write_text(code, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("gen_crypto_mod", str(mod_file))
+    assert spec is not None and spec.loader is not None
+    gen_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = gen_mod
+    try:
+        spec.loader.exec_module(gen_mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+    eng_cls = gen_mod.ArxivAlgorithmEngine_2608_15888
 
     # 1. Default key is random per instance (no static hardcoded key) and empty key fails closed
     e1 = eng_cls()
@@ -349,15 +360,23 @@ def test_synthesizer_metadata_escaping_crypto_binding_and_lru_bounds() -> None:
     assert len(bounded._consumed_nonces) <= 64
 
 
-def test_dream_rsi_empty_corpus_guard_preserves_finite_bounds_and_barrier() -> None:
+def test_dream_rsi_empty_corpus_guard_preserves_finite_bounds_and_barrier(tmp_path: Path) -> None:
     _, _, base_code = _build_base_2608()
     guard_mut = next(fn for name, _, fn in DREAM_EXTRA_MICRO_MUTATIONS if name == "dream_micro_fast_empty_corpus_guard")
     mutated = guard_mut(base_code)
     assert "if not payload_corpus:" in mutated
 
-    ns: Dict[str, Any] = {}
-    exec(compile(mutated, "<dream_mut_test>", "exec"), ns)
-    scan_fn = ns["scan_and_score_payload"]
+    mod_file = tmp_path / "gen_dream_mut_mod.py"
+    mod_file.write_text(mutated, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("gen_dream_mut_mod", str(mod_file))
+    assert spec is not None and spec.loader is not None
+    mut_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mut_mod
+    try:
+        spec.loader.exec_module(mut_mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+    scan_fn = mut_mod.scan_and_score_payload
 
     for bad_w in (float("nan"), float("inf"), -10.0):
         _, nc, w, _ = scan_fn("", ("tok_a",), bad_w, 0.01)
