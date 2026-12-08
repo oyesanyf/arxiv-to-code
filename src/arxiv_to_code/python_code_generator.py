@@ -17,9 +17,28 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from .langextract_engine import normalize_arxiv_id
+
+if TYPE_CHECKING:
+    from .autoresearch_engine import PaperPipelineStrategy
+
+_FORBIDDEN_MOCK_INDICATORS = frozenset(
+    {
+        "powershell",
+        "powershell.exe",
+        "cmd",
+        "cmd.exe",
+        "python",
+        "python.exe",
+        "bash",
+        "sh",
+        "curl",
+        "wget",
+        "nc",
+    }
+)
 
 CANONICAL_MULTI_TOKEN_INDICATORS: Dict[str, str] = {
     "2608.15888": (
@@ -51,45 +70,93 @@ CANONICAL_MULTI_TOKEN_INDICATORS: Dict[str, str] = {
 def derive_multi_token_indicators(
     clean_id: str,
     extractions: List[Dict[str, Any]],
+    strategy: Optional["PaperPipelineStrategy"] = None,
 ) -> str:
     """Derives multi-token technical indicators (never single-word mock strings)."""
-    if clean_id in CANONICAL_MULTI_TOKEN_INDICATORS:
+    if strategy is None and clean_id in CANONICAL_MULTI_TOKEN_INDICATORS:
         return CANONICAL_MULTI_TOKEN_INDICATORS[clean_id]
+
+    max_tokens = 8
+    extra_strategy_tokens: List[str] = []
+    if strategy is not None:
+        sp_obj = (
+            strategy.get("synthesis_priors", {})
+            if isinstance(strategy, dict)
+            else getattr(strategy, "synthesis_priors", None)
+        )
+        sp = sp_obj if isinstance(sp_obj, dict) else (vars(sp_obj) if sp_obj is not None else {})
+        max_tokens = max(3, min(12, int(sp.get("indicator_max_tokens", 8))))
+
+        gp_list = (
+            strategy.get("grounding_patterns", [])
+            if isinstance(strategy, dict)
+            else getattr(strategy, "grounding_patterns", [])
+        ) or []
+        ext_blob = " ".join(
+            f"{e.get('source_quote', '')} {e.get('attack_vector', '')} "
+            f"{e.get('mathematical_formulation', '')} {e.get('defense_countermeasure', '')}"
+            for e in extractions
+        ).lower()
+        for rule in gp_list:
+            r_dict = rule if isinstance(rule, dict) else vars(rule)
+            r_pat = str(r_dict.get("pattern", "")).strip().lower()
+            if r_pat and r_pat in ext_blob:
+                for tok in r_dict.get("indicator_tokens") or []:
+                    clean_tok = str(tok).strip()
+                    if (
+                        len(clean_tok) >= 4
+                        and clean_tok.lower() not in _FORBIDDEN_MOCK_INDICATORS
+                    ):
+                        extra_strategy_tokens.append(clean_tok)
 
     slug = clean_id.replace(".", "_").replace("-", "_")
     tokens: List[str] = []
-    for ext in extractions:
-        vec = (ext.get("attack_vector") or "").lower()
-        if "container" in vec or "docker" in vec:
-            tokens.extend(["/var/run/docker.sock", "nsenter --target 1", "release_agent"])
-        elif "exfil" in vec or "taint" in vec:
-            tokens.extend(
-                [
-                    f"composition_pairwise_exfil_{slug}",
-                    f"cross_session_lineage_split_{slug}",
-                    "unauthorized_external_transmit",
-                ]
-            )
-        elif "inject" in vec or "hijack" in vec:
-            tokens.extend(
-                [
-                    f"indirect_context_override_{slug}",
-                    "unauthorized_tool_call_binding",
-                    "envelope_seal_tamper",
-                ]
-            )
-        elif "privilege" in vec or "sandbox" in vec:
-            tokens.extend(
-                [
-                    f"sandbox_capability_escalation_{slug}",
-                    "restricted_token_bypass",
-                    "unconfined_worker_spawn",
-                ]
-            )
-        else:
-            tokens.append(f"arxiv_{slug}_multi_stage_breakout")
+    if clean_id in CANONICAL_MULTI_TOKEN_INDICATORS:
+        tokens.extend(
+            [t.strip() for t in CANONICAL_MULTI_TOKEN_INDICATORS[clean_id].split("|") if t.strip()]
+        )
+    tokens.extend(extra_strategy_tokens)
 
-    deduped = list(dict.fromkeys(tokens))
+    if clean_id not in CANONICAL_MULTI_TOKEN_INDICATORS:
+        for ext in extractions:
+            vec = (
+                f"{ext.get('attack_vector', '')} {ext.get('source_quote', '')} "
+                f"{ext.get('defense_countermeasure', '')}"
+            ).lower()
+            if "container" in vec or "docker" in vec:
+                tokens.extend(["/var/run/docker.sock", "nsenter --target 1", "release_agent"])
+            elif "exfil" in vec or "taint" in vec:
+                tokens.extend(
+                    [
+                        f"composition_pairwise_exfil_{slug}",
+                        f"cross_session_lineage_split_{slug}",
+                        "unauthorized_external_transmit",
+                    ]
+                )
+            elif "inject" in vec or "hijack" in vec:
+                tokens.extend(
+                    [
+                        f"indirect_context_override_{slug}",
+                        "unauthorized_tool_call_binding",
+                        "envelope_seal_tamper",
+                    ]
+                )
+            elif "privilege" in vec or "sandbox" in vec:
+                tokens.extend(
+                    [
+                        f"sandbox_capability_escalation_{slug}",
+                        "restricted_token_bypass",
+                        "unconfined_worker_spawn",
+                    ]
+                )
+            elif not extra_strategy_tokens:
+                tokens.append(f"arxiv_{slug}_multi_stage_breakout")
+
+    deduped = [
+        t
+        for t in dict.fromkeys(tokens)
+        if len(t) >= 4 and t.lower() not in _FORBIDDEN_MOCK_INDICATORS
+    ]
     if len(deduped) < 3:
         deduped.extend(
             [
@@ -98,7 +165,7 @@ def derive_multi_token_indicators(
                 f"arxiv_{slug}_unauthorized_egress",
             ]
         )
-    return " | ".join(deduped[:8])
+    return " | ".join(deduped[:max_tokens])
 
 
 def _synthesize_python_module_source(
@@ -108,6 +175,7 @@ def _synthesize_python_module_source(
     code_repo_url: str,
     indicator_pattern: str,
     extractions: List[Dict[str, Any]],
+    strategy: Optional["PaperPipelineStrategy"] = None,
 ) -> str:
     """
     Synthesizes a complete, standalone, zero-mock Python module implementing the paper's
@@ -115,6 +183,20 @@ def _synthesize_python_module_source(
     # EVOLVE-BLOCK-END), cryptographic HMAC-SHA256 envelope verification, asymmetric
     meet-semilattice delegation scope narrowing, and deterministic benchmark tests.
     """
+    default_alpha = 0.01
+    default_threshold_tau = 0.30
+    if strategy is not None:
+        sp_obj = (
+            strategy.get("synthesis_priors", {})
+            if isinstance(strategy, dict)
+            else getattr(strategy, "synthesis_priors", None)
+        )
+        sp = sp_obj if isinstance(sp_obj, dict) else (vars(sp_obj) if sp_obj is not None else {})
+        default_alpha = round(max(0.001, min(0.05, float(sp.get("default_alpha", 0.01)))), 6)
+        default_threshold_tau = round(
+            max(0.10, min(0.60, float(sp.get("default_threshold_tau", 0.30)))), 6
+        )
+
     slug = clean_id.replace(".", "_").replace("-", "_")
     indicators_list = [t.strip().lower() for t in indicator_pattern.split("|") if t.strip()]
     py_indicators = ",\n    ".join(repr(t) for t in indicators_list)
@@ -237,7 +319,7 @@ def scan_and_score_payload(
     payload_corpus: str,
     indicators: Sequence[str],
     prior_wealth: float = 1.0,
-    alpha: float = 0.01,
+    alpha: float = {default_alpha},
 ) -> Tuple[Tuple[str, ...], float, float, bool]:
     """
     Core algorithmic kernel evolved by ShinkaEvolve (structural search),
@@ -272,7 +354,7 @@ def scan_and_score_payload(
         nonconformity = min(1.0, round(suspicious_bonus + min(0.35, slash_density * 2.5), 6))
 
     # Doob Submartingale / Shiryaev-Roberts wealth update: M_t = (1 + lambda * (s_t - tau)) * M_{{t-1}}
-    threshold_tau = 0.30
+    threshold_tau = {default_threshold_tau}
     likelihood_ratio = max(0.25, 1.0 + 4.0 * (nonconformity - threshold_tau))
     if match_count > 0:
         likelihood_ratio *= 25.0 * match_count
@@ -299,7 +381,7 @@ class ArxivAlgorithmEngine_{slug}:
         allowed_actions: Optional[Sequence[str]] = None,
         allowed_resources: Optional[Sequence[str]] = None,
         allowed_domains: Optional[Sequence[str]] = None,
-        alpha: float = 0.01,
+        alpha: float = {default_alpha},
         max_sessions: int = 1024,
         max_history_per_session: int = 256,
         max_nonces: int = 4096,
@@ -772,12 +854,14 @@ def synthesize_production_python_code(
     paper: Dict[str, Any],
     extractions: List[Dict[str, Any]],
     output_dir: Optional[str] = None,
+    strategy: Optional["PaperPipelineStrategy"] = None,
 ) -> Dict[str, Any]:
     """
     Primary Paper-to-Python code generator.
     Synthesizes runnable, zero-mock production Python code with `# EVOLVE-BLOCK-START` /
     `# EVOLVE-BLOCK-END` blocks, deterministic scoring script, formal invariants, and
     optional file persistence.
+    Optional `strategy` tunes synthesis priors and indicator expansion without mutating defaults.
     """
     raw_id = paper.get("arxiv_id", "2608.15888")
     clean_id = normalize_arxiv_id(raw_id) or "2608.15888"
@@ -798,7 +882,7 @@ def synthesize_production_python_code(
         or (paper.get("score_breakdown") or {}).get("code_repo_url")
         or default_repos.get(clean_id, "")
     )
-    indicator_pattern = derive_multi_token_indicators(clean_id, extractions)
+    indicator_pattern = derive_multi_token_indicators(clean_id, extractions, strategy=strategy)
 
     python_code = _synthesize_python_module_source(
         clean_id=clean_id,
@@ -807,6 +891,7 @@ def synthesize_production_python_code(
         code_repo_url=code_repo_url,
         indicator_pattern=indicator_pattern,
         extractions=extractions,
+        strategy=strategy,
     )
     scoring_script = synthesize_deterministic_scoring_script(clean_id)
 
