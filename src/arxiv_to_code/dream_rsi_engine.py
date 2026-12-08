@@ -122,11 +122,17 @@ DREAM_EXTRA_MICRO_MUTATIONS: List[Tuple[str, str, Callable[[str], str]]] = [
     ),
     (
         "dream_micro_fast_empty_corpus_guard",
-        "Added immediate empty-string short-circuit before lowercasing payload corpus.",
+        "Added immediate empty-string short-circuit before lowercasing payload corpus while preserving finite bounds and stopping barrier.",
         lambda code: (
             code.replace(
                 "corpus_lc = payload_corpus.lower()",
-                "if not payload_corpus:\n        return (), 0.0, prior_wealth, False\n    corpus_lc = payload_corpus.lower()",
+                (
+                    "if not payload_corpus:\n"
+                    "        safe_p = prior_wealth if (0.0 <= prior_wealth < 1e12) else 1.0\n"
+                    "        safe_a = alpha if alpha > 1e-6 else 1e-6\n"
+                    "        return (), 0.0, round(safe_p, 6), (safe_p >= (1.0 / safe_a))\n"
+                    "    corpus_lc = payload_corpus.lower()"
+                ),
                 1,
             )
             if "if not payload_corpus:" not in code and "corpus_lc = payload_corpus.lower()" in code
