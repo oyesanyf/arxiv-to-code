@@ -15,6 +15,7 @@ Translates arXiv research papers and their Google LangExtract 3-class grounded s
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -117,21 +118,38 @@ def _synthesize_python_module_source(
     slug = clean_id.replace(".", "_").replace("-", "_")
     indicators_list = [t.strip().lower() for t in indicator_pattern.split("|") if t.strip()]
     py_indicators = ",\n    ".join(repr(t) for t in indicators_list)
-    safe_title = title.replace('"', '\\"')
+
+    def _safe_doc_line(raw: str) -> str:
+        return (
+            raw.replace("\\", "\\\\")
+            .replace('"""', '\\"\\"\\"')
+            .replace("'''", "\\'\\'\\'")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .strip()
+        )
+
+    safe_title = _safe_doc_line(title)
     repo_url = code_repo_url if code_repo_url else f"https://arxiv.org/abs/{clean_id}"
+    safe_repo_doc = _safe_doc_line(repo_url)
+    safe_paper_id_lit = json.dumps(full_arxiv_id)
+    safe_rule_id_lit = json.dumps(f"ARXIV-PY-{clean_id}")
+    safe_repo_url_lit = json.dumps(repo_url)
 
     grounded_math = [
         e.get("mathematical_formulation") or e.get("attack_vector", "")
         for e in extractions
         if e.get("extraction_class") == "mathematical_formulation"
     ]
-    math_summary = "; ".join(m for m in grounded_math if m) or "Conformal & Martingale Sequential Invariant Bound"
+    math_summary = _safe_doc_line(
+        "; ".join(m for m in grounded_math if m) or "Conformal & Martingale Sequential Invariant Bound"
+    )
 
     return f'''#!/usr/bin/env python3
 """
-Production Python Module synthesized by ArXiv-to-Code from `arXiv:{full_arxiv_id}`
+Production Python Module synthesized by ArXiv-to-Code from `arXiv:{_safe_doc_line(full_arxiv_id)}`
 Title: {safe_title}
-Reference Repository: {repo_url}
+Reference Repository: {safe_repo_doc}
 Mathematical Formulations: {math_summary}
 
 Compatible with ShinkaEvolve, OpenEvolve & Dream-RSI RL via EVOLVE-BLOCK markers,
@@ -141,17 +159,20 @@ and pytest discovery.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import hmac
+import json
+import secrets
 import time
 import tracemalloc
 import unittest
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-ARXIV_PAPER_ID: str = "{full_arxiv_id}"
-ARXIV_RULE_ID: str = "ARXIV-PY-{clean_id}"
-VERIFIED_CODE_REPO: str = "{repo_url}"
+ARXIV_PAPER_ID: str = {safe_paper_id_lit}
+ARXIV_RULE_ID: str = {safe_rule_id_lit}
+VERIFIED_CODE_REPO: str = {safe_repo_url_lit}
 
 MULTI_TOKEN_TECHNICAL_INDICATORS: Tuple[str, ...] = (
     {py_indicators},
@@ -274,13 +295,22 @@ class ArxivAlgorithmEngine_{slug}:
 
     def __init__(
         self,
-        signing_key: bytes = b"arxiv-to-code-hmac-sha256-key-v1",
+        signing_key: Optional[bytes] = None,
         allowed_actions: Optional[Sequence[str]] = None,
         allowed_resources: Optional[Sequence[str]] = None,
         allowed_domains: Optional[Sequence[str]] = None,
         alpha: float = 0.01,
+        max_sessions: int = 1024,
+        max_history_per_session: int = 256,
+        max_nonces: int = 4096,
     ) -> None:
-        self._signing_key = bytes(signing_key)
+        if signing_key is None:
+            self._signing_key = secrets.token_bytes(32)
+        else:
+            key_bytes = bytes(signing_key)
+            if not key_bytes:
+                raise ValueError("signing_key must be non-empty")
+            self._signing_key = key_bytes
         acts = frozenset(allowed_actions) if allowed_actions is not None else frozenset(["*"])
         res = frozenset(allowed_resources) if allowed_resources is not None else frozenset(["*"])
         doms = frozenset(allowed_domains) if allowed_domains is not None else frozenset(["*"])
@@ -293,13 +323,50 @@ class ArxivAlgorithmEngine_{slug}:
                 [("read_sensitive", "encode_payload", "external_transmit")]
             ),
         )
-        self._alpha = alpha
-        self._session_history: Dict[str, List[str]] = {{}}
-        self._session_wealth: Dict[str, float] = {{}}
-        self._consumed_nonces: set[str] = set()
+        self._alpha = alpha if alpha > 1e-6 else 1e-6
+        self._max_sessions = max(16, int(max_sessions))
+        self._max_history_per_session = max(16, int(max_history_per_session))
+        self._max_nonces = max(64, int(max_nonces))
+        self._session_history: "OrderedDict[str, List[str]]" = OrderedDict()
+        self._session_wealth: "OrderedDict[str, float]" = OrderedDict()
+        self._consumed_nonces: "OrderedDict[str, None]" = OrderedDict()
 
-    def issue_envelope_seal(self, actor_id: str, session_id: str, action: str) -> str:
-        msg = f"{{ARXIV_RULE_ID}}|{{actor_id}}|{{session_id}}|{{action}}".encode("utf-8")
+    def _record_session_wealth(self, session_id: str, wealth: float) -> None:
+        self._session_wealth[session_id] = wealth
+        self._session_wealth.move_to_end(session_id)
+        while len(self._session_wealth) > self._max_sessions:
+            self._session_wealth.popitem(last=False)
+
+    def _append_session_history(self, session_id: str, action: str) -> None:
+        hist = self._session_history.get(session_id)
+        if hist is None:
+            hist = []
+            self._session_history[session_id] = hist
+        self._session_history.move_to_end(session_id)
+        hist.append(action)
+        if len(hist) > self._max_history_per_session:
+            del hist[: len(hist) - self._max_history_per_session]
+        while len(self._session_history) > self._max_sessions:
+            self._session_history.popitem(last=False)
+
+    def _record_nonce(self, nonce: str) -> None:
+        self._consumed_nonces[nonce] = None
+        self._consumed_nonces.move_to_end(nonce)
+        while len(self._consumed_nonces) > self._max_nonces:
+            self._consumed_nonces.popitem(last=False)
+
+    def issue_envelope_seal(
+        self,
+        actor_id: str,
+        session_id: str,
+        action: str,
+        resource: str = "default_resource",
+        domain: str = "default",
+    ) -> str:
+        msg = json.dumps(
+            [ARXIV_RULE_ID, actor_id, session_id, action, resource, domain],
+            separators=(",", ":"),
+        ).encode("utf-8")
         return hmac.new(self._signing_key, msg, hashlib.sha256).hexdigest()
 
     @staticmethod
@@ -328,7 +395,13 @@ class ArxivAlgorithmEngine_{slug}:
         delegation_chain: Optional[Sequence[DelegationScope]] = None,
         approval_nonce: Optional[str] = None,
     ) -> GateVerdict:
-        expected_seal = self.issue_envelope_seal(actor_id, session_id, action)
+        expected_seal = self.issue_envelope_seal(
+            actor_id,
+            session_id,
+            action,
+            resource=resource,
+            domain=domain,
+        )
         if not hmac.compare_digest(envelope_seal, expected_seal):
             return self._build_verdict(
                 allowed=False,
@@ -415,6 +488,7 @@ class ArxivAlgorithmEngine_{slug}:
         )
 
         if triggered:
+            self._record_session_wealth(session_id, wealth)
             return self._build_verdict(
                 allowed=False,
                 matched=matched if matched else ("martingale_barrier_exceeded",),
@@ -428,9 +502,9 @@ class ArxivAlgorithmEngine_{slug}:
             )
 
         if approval_nonce is not None:
-            self._consumed_nonces.add(approval_nonce)
-        self._session_wealth[session_id] = max(1.0, wealth * 0.95)
-        self._session_history.setdefault(session_id, []).append(action)
+            self._record_nonce(approval_nonce)
+        self._record_session_wealth(session_id, max(1.0, wealth * 0.95))
+        self._append_session_history(session_id, action)
 
         return self._build_verdict(
             allowed=True,
@@ -528,13 +602,26 @@ def _verify_all_invariants() -> Tuple[int, int]:
         actions=frozenset(["compile_workspace"]),
         data_domains=frozenset(["engineering"]),
     )
-    seal_narrow = engine.issue_envelope_seal("agent-worker", "sess-narrow", "compile_workspace")
+    seal_narrow_a = engine.issue_envelope_seal(
+        "agent-worker",
+        "sess-narrow",
+        "compile_workspace",
+        resource="repo_a",
+        domain="engineering",
+    )
+    seal_narrow_b = engine.issue_envelope_seal(
+        "agent-worker",
+        "sess-narrow",
+        "compile_workspace",
+        resource="repo_b",
+        domain="engineering",
+    )
     v_allow_res = engine.evaluate_action(
         "agent-worker",
         "sess-narrow",
         "compile_workspace",
         benign_corpus,
-        seal_narrow,
+        seal_narrow_a,
         delegated_scope=narrow_scope,
         resource="repo_a",
         domain="engineering",
@@ -544,12 +631,12 @@ def _verify_all_invariants() -> Tuple[int, int]:
         "sess-narrow",
         "compile_workspace",
         benign_corpus,
-        seal_narrow,
+        seal_narrow_b,
         delegated_scope=narrow_scope,
         resource="repo_b",
         domain="engineering",
     )
-    if v_allow_res.allowed and not v_deny_res.allowed:
+    if v_allow_res.allowed and (not v_deny_res.allowed) and v_deny_res.session_lineage_verified:
         passed += 1
 
     # Test 6: Multi-hop APC delegation chain narrowing + approval-token replay nonce rejection
@@ -563,7 +650,13 @@ def _verify_all_invariants() -> Tuple[int, int]:
         actions=frozenset(["read_public"]),
         data_domains=frozenset(["engineering"]),
     )
-    seal_hop = engine.issue_envelope_seal("agent-worker", "sess-apc", "read_public")
+    seal_hop = engine.issue_envelope_seal(
+        "agent-worker",
+        "sess-apc",
+        "read_public",
+        resource="repo_a",
+        domain="engineering",
+    )
     v_apc_ok = engine.evaluate_action(
         "agent-worker",
         "sess-apc",
