@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .autoresearch_engine import run_autoresearch_paper_pipeline as _run_autoresearch_paper_pipeline_impl
 from .code_repair import auto_repair_generated_code as _auto_repair_generated_code_impl
 from .dream_rsi_engine import run_dream_rsi_rl_optimization as _run_dream_rsi_rl_impl
 from .dynarot import DynaRotModelRouter
@@ -796,19 +797,54 @@ async def provision_lean_and_formal_papers(
         return json.dumps({"error": str(exc)}, indent=2)
 
 
+# =============================================================================
+# Tool 12: autoresearch_paper_pipeline
+# =============================================================================
+
+@server.tool()
+async def autoresearch_paper_pipeline(
+    max_iterations: int = 6,
+    budget_seconds: float = 60.0,
+    use_llm: bool = False,
+    output_dir: str = "generated/autoresearch",
+    seed: int = 42,
+    model_id: str = "",
+) -> str:
+    """
+    Runs the local autonomous research loop (`autoresearch`) over the upstream Paper Grounding,
+    Multi-Factor Ranking & Synthesis Policy (`autoresearch_strategy.json`) against the immutable
+    8-paper corpus, enforcing exact CharInterval grounding, strict 2610.09167 novelty gating,
+    and Layer-1 deterministic code verification, and emitting TSV/JSONL keep/discard audit logs.
+    """
+    try:
+        report = _run_autoresearch_paper_pipeline_impl(
+            max_iterations=int(max_iterations),
+            budget_seconds=float(budget_seconds),
+            use_llm=bool(use_llm),
+            out_dir=output_dir.strip() or "generated/autoresearch",
+            seed=int(seed),
+            model_id=model_id.strip() or None,
+        )
+        summary = {k: v for k, v in report.items() if k != "history"}
+        return json.dumps(summary, indent=2)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, indent=2)
+
+
 def build_mcp_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arxiv-to-code-mcp",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "ArXiv-to-Code Universal MCP Server (stdio JSON-RPC 2.0)\n"
-            "Exposes 11 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
+            "Exposes 12 specialized tools for arXiv search, 3-class Google LangExtract character-span\n"
             "grounding, Paper-to-Python code synthesis, ModelFusion DynaRot hardware-aware routing,\n"
             "combined ShinkaEvolve + OpenEvolve evolutionary search, Dream-RSI RL optimization,\n"
-            "LLM/Panel code verification, and Lean 4 / google-deepmind/formal-papers validation."
+            "LLM/Panel code verification, Lean 4 / google-deepmind/formal-papers validation, and\n"
+            "autonomous paper grounding/ranking/synthesis policy autoresearch."
         ),
         epilog=(
-            "Registered MCP Tools (11 Tools):\n"
+            "Registered MCP Tools (12 Tools):\n"
             "  1. arxiv_to_code_status              : Health, versions, active DynaRot tier & ranking weights\n"
             "  2. dynarot_hardware_route_and_install: Live free RAM/VRAM probe, Pareto knee-point & ollama pull\n"
             "  3. search_and_rank_arxiv_papers      : Search arXiv, 3-class LangExtract grounding & Python codegen\n"
@@ -820,12 +856,13 @@ def build_mcp_arg_parser() -> argparse.ArgumentParser:
             "  9. verify_generated_python_code      : Verify generated Python code via Deterministic Gate + LLM/Panel\n"
             " 10. optimize_code_with_dream_rsi_rl   : Dream-RSI RL (Evolving Replay Worlds + Offline Dreaming + 95% CI)\n"
             " 11. provision_lean_and_formal_papers  : Non-interactive Lean 4 (`elan`) & `formal-papers` setup/cache\n"
+            " 12. autoresearch_paper_pipeline       : Local autonomous ratchet for grounding, ranking & synthesis policy\n"
         ),
     )
     parser.add_argument(
         "--list-tools",
         action="store_true",
-        help="Print JSON catalog of all 11 registered MCP tools and exit",
+        help="Print JSON catalog of all 12 registered MCP tools and exit",
     )
     parser.add_argument(
         "-V",
@@ -853,12 +890,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             {"name": "verify_generated_python_code", "description": verify_generated_python_code.__doc__.strip()},
             {"name": "optimize_code_with_dream_rsi_rl", "description": optimize_code_with_dream_rsi_rl.__doc__.strip()},
             {"name": "provision_lean_and_formal_papers", "description": provision_lean_and_formal_papers.__doc__.strip()},
+            {"name": "autoresearch_paper_pipeline", "description": autoresearch_paper_pipeline.__doc__.strip()},
         ]
-        print(json.dumps({"server": "arxiv-to-code", "total_tools": 11, "tools": tools_catalog}, indent=2))
+        print(json.dumps({"server": "arxiv-to-code", "total_tools": 12, "tools": tools_catalog}, indent=2))
         return
 
     sys.stderr.write(
-        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI RL + Panel + Lean Verifier MCP Server on stdio (11 Tools Registered)...\n"
+        "Starting ArXiv-to-Code + Google LangExtract + ModelFusion DynaRot + ShinkaEvolve/OpenEvolve + Dream-RSI RL + Panel + Lean Verifier + Autoresearch MCP Server on stdio (12 Tools Registered)...\n"
     )
     sys.stderr.flush()
     server.run(transport="stdio")
