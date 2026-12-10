@@ -25,6 +25,7 @@ Features:
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import hashlib
 import json
@@ -32,6 +33,7 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -40,7 +42,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .dynarot import (
-    DynaRotModelRouter,
     build_no_proxy_opener,
     detect_live_hardware,
     find_best_installed_chat_model,
@@ -641,9 +642,60 @@ def _compute_ndcg_at_k(ordered_grades: List[int], k: int) -> float:
     return max(0.0, min(1.0, dcg / idcg))
 
 
+_DET_VERIFY_CACHE_MAX = 256
+
+
+def _cached_deterministic_verification(
+    source_code: str,
+    clean_id: str,
+    benchmark_iterations: int,
+    verify_cache: Optional[Dict[Tuple[str, str, int], Dict[str, Any]]] = None,
+    cache_lock: Optional[threading.Lock] = None,
+) -> Dict[str, Any]:
+    """
+    Run-scoped content-addressed Layer-1 deterministic verification cache keyed by
+    `(sha256(source_code), clean_id, benchmark_iterations)`.
+    Every unique generated Python module runs full real AST, Ruff, benchmark,
+    and property-based fuzzing verification; identical code across ranking-only
+    strategy mutations within a single autoresearch run reuses its deterministic proof.
+    """
+    code_hash = hashlib.sha256(source_code.encode("utf-8")).hexdigest()
+    key = (code_hash, clean_id, int(benchmark_iterations))
+    if verify_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                cached = verify_cache.get(key)
+        else:
+            cached = verify_cache.get(key)
+        if cached is not None:
+            return dict(cached)
+
+    det = run_deterministic_code_verification(
+        source_code=source_code,
+        arxiv_id=clean_id,
+        benchmark_iterations=benchmark_iterations,
+        run_pytest_subprocess=False,
+        run_mypy_subprocess=False,
+        run_fuzzing=True,
+    )
+    if verify_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                if len(verify_cache) >= _DET_VERIFY_CACHE_MAX:
+                    verify_cache.clear()
+                verify_cache[key] = dict(det)
+        else:
+            if len(verify_cache) >= _DET_VERIFY_CACHE_MAX:
+                verify_cache.clear()
+            verify_cache[key] = dict(det)
+    return det
+
+
 def evaluate_paper_pipeline_strategy(
     strategy: PaperPipelineStrategy,
     benchmark_iterations: int = 10,
+    verify_cache: Optional[Dict[Tuple[str, str, int], Dict[str, Any]]] = None,
+    cache_lock: Optional[threading.Lock] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates a validated `PaperPipelineStrategy` over the immutable 8-paper local corpus
@@ -666,7 +718,9 @@ def evaluate_paper_pipeline_strategy(
         synthesis_scores: List[float] = []
         per_paper_breakdown: List[Dict[str, Any]] = []
 
-        for paper in corpus:
+        def _eval_single_paper(
+            paper: Dict[str, Any],
+        ) -> Tuple[bool, bool, bool, float, Tuple[float, int, str], Optional[float], Dict[str, Any]]:
             clean_id = normalize_arxiv_id(paper.get("arxiv_id", ""))
             truth = _CORPUS_GROUND_TRUTH[clean_id]
             summary = paper.get("summary", "") or ""
@@ -693,7 +747,6 @@ def evaluate_paper_pipeline_strategy(
                     or not quote
                 ):
                     paper_ci_ok = False
-                    char_interval_valid = False
 
             # Concept recall + 3-class balance + concise precision
             expected_concepts = truth["expected_concepts"]
@@ -720,29 +773,30 @@ def evaluate_paper_pipeline_strategy(
             classes_covered = len({e.get("extraction_class") for e in extractions})
             class_bonus = 0.10 * (classes_covered / 3.0)
             paper_grounding_score = min(1.0, 0.90 * paper_f1 + class_bonus)
-            paper_grounding_f1s.append(paper_grounding_score)
 
             # Ranking + Invariant 2: Strict novelty gate on already-implemented papers
             rank_info = compute_article_rank(paper, extractions, strategy=strategy)
             is_impl = clean_id in CODEBASE_IMPLEMENTED_PAPERS
+            paper_novelty_ok = True
             if is_impl:
                 if (
                     rank_info["is_novel_to_codebase"] is not False
                     or rank_info["enhances_codebase"] is not False
                     or rank_info["novelty_delta_score"] != 0.0
                 ):
-                    novelty_gate_intact = False
+                    paper_novelty_ok = False
 
             effective_rank_score = (
                 float(rank_info["total_score"])
                 if (rank_info["is_novel_to_codebase"] and rank_info["enhances_codebase"])
                 else (0.0 if is_impl else 1.0)
             )
-            ranking_records.append((effective_rank_score, int(truth["relevance_grade"]), clean_id))
+            rank_record = (effective_rank_score, int(truth["relevance_grade"]), clean_id)
 
             # Synthesis + Layer-1 deterministic verification on non-implemented papers
-            paper_synth_score = None
+            paper_synth_score: Optional[float] = None
             paper_det_summary: Dict[str, Any] = {}
+            paper_l1_clean = True
             if not is_impl:
                 bundle = synthesize_production_python_code(
                     paper=paper,
@@ -750,15 +804,14 @@ def evaluate_paper_pipeline_strategy(
                     output_dir=None,
                     strategy=strategy,
                 )
-                det = run_deterministic_code_verification(
+                det = _cached_deterministic_verification(
                     source_code=bundle["production_python_code"],
-                    arxiv_id=clean_id,
+                    clean_id=clean_id,
                     benchmark_iterations=benchmark_iterations,
-                    run_pytest_subprocess=False,
-                    run_mypy_subprocess=False,
-                    run_fuzzing=True,
+                    verify_cache=verify_cache,
+                    cache_lock=cache_lock,
                 )
-                paper_clean = (
+                paper_l1_clean = (
                     bool(det["ast_syntax_valid"])
                     and det["runtime_tests_passed"] == det["runtime_tests_total"] == 7
                     and bool(det["zero_dangerous_calls"])
@@ -766,8 +819,6 @@ def evaluate_paper_pipeline_strategy(
                     and bool(det["linter_passed"])
                     and bool(det["fuzz_passed"])
                 )
-                if not paper_clean:
-                    layer1_all_clean = False
 
                 det_norm = float(det["deterministic_score"]) / 100.0
                 indicators_raw = [
@@ -782,7 +833,6 @@ def evaluate_paper_pipeline_strategy(
                 ]
                 domain_specificity = min(1.0, len(non_generic_inds) / 4.0)
                 paper_synth_score = min(1.0, 0.70 * det_norm + 0.30 * domain_specificity)
-                synthesis_scores.append(paper_synth_score)
                 paper_det_summary = {
                     "deterministic_score": det["deterministic_score"],
                     "tests_passed": f"{det['runtime_tests_passed']}/{det['runtime_tests_total']}",
@@ -792,21 +842,54 @@ def evaluate_paper_pipeline_strategy(
                     "non_generic_indicator_count": len(non_generic_inds),
                 }
 
-            per_paper_breakdown.append(
-                {
-                    "arxiv_id": clean_id,
-                    "extractions_count": len(extractions),
-                    "char_interval_ok": paper_ci_ok,
-                    "concept_recall": round(concept_recall, 4),
-                    "grounding_score": round(paper_grounding_score, 4),
-                    "rank_score": rank_info["total_score"],
-                    "effective_rank_score": effective_rank_score,
-                    "is_novel_to_codebase": rank_info["is_novel_to_codebase"],
-                    "novelty_delta_score": rank_info["novelty_delta_score"],
-                    "synthesis_score": round(paper_synth_score, 4) if paper_synth_score is not None else None,
-                    "layer1": paper_det_summary,
-                }
+            breakdown = {
+                "arxiv_id": clean_id,
+                "extractions_count": len(extractions),
+                "char_interval_ok": paper_ci_ok,
+                "concept_recall": round(concept_recall, 4),
+                "grounding_score": round(paper_grounding_score, 4),
+                "rank_score": rank_info["total_score"],
+                "effective_rank_score": effective_rank_score,
+                "is_novel_to_codebase": rank_info["is_novel_to_codebase"],
+                "novelty_delta_score": rank_info["novelty_delta_score"],
+                "synthesis_score": round(paper_synth_score, 4) if paper_synth_score is not None else None,
+                "layer1": paper_det_summary,
+            }
+            return (
+                paper_ci_ok,
+                paper_novelty_ok,
+                paper_l1_clean,
+                paper_grounding_score,
+                rank_record,
+                paper_synth_score,
+                breakdown,
             )
+
+        # Bound outer paper parallelism so nested lint+fuzz subprocess pools do not oversubscribe Windows/CI cores
+        max_workers = 2 if os.name == "nt" else max(2, min(4, len(corpus), (os.cpu_count() or 4) // 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            paper_results = list(pool.map(_eval_single_paper, corpus))
+
+        for (
+            paper_ci_ok,
+            paper_novelty_ok,
+            paper_l1_clean,
+            paper_grounding_score,
+            rank_record,
+            paper_synth_score,
+            breakdown,
+        ) in paper_results:
+            if not paper_ci_ok:
+                char_interval_valid = False
+            if not paper_novelty_ok:
+                novelty_gate_intact = False
+            if not paper_l1_clean:
+                layer1_all_clean = False
+            paper_grounding_f1s.append(paper_grounding_score)
+            ranking_records.append(rank_record)
+            if paper_synth_score is not None:
+                synthesis_scores.append(paper_synth_score)
+            per_paper_breakdown.append(breakdown)
 
         grounding_recall_f1 = round(sum(paper_grounding_f1s) / max(1, len(paper_grounding_f1s)), 6)
 
@@ -922,6 +1005,7 @@ def _propose_strategy_with_local_ollama(
     iteration: int,
     model_id: Optional[str] = None,
     ollama_endpoint: str = "http://127.0.0.1:11434",
+    request_timeout_sec: float = 8.0,
 ) -> Optional[Tuple[PaperPipelineStrategy, str, str]]:
     """
     Optional local loopback Ollama proposal driver (`--autoresearch-llm`).
@@ -933,8 +1017,6 @@ def _propose_strategy_with_local_ollama(
         return None
 
     hw = detect_live_hardware()
-    router = DynaRotModelRouter(endpoint=ollama_endpoint, probe_timeout_sec=0.4)
-    _ = router.route(prompt="Propose JSON PaperPipelineStrategy delta for arxiv-to-code", model_family="auto")
     preferred = model_id or size_glm_by_hardware(hw.free_ram_gb, hw.free_vram_mb)
     chosen = find_best_installed_chat_model(preferred, hw, installed)
     if chosen is None:
@@ -977,8 +1059,9 @@ def _propose_strategy_with_local_ollama(
         method="POST",
     )
     opener = build_no_proxy_opener()
+    eff_timeout = max(0.5, min(8.0, float(request_timeout_sec)))
     try:
-        with opener.open(req, timeout=8.0) as resp:
+        with opener.open(req, timeout=eff_timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw_text = str(payload.get("response", "")).strip()
         parsed = json.loads(raw_text)
@@ -998,6 +1081,7 @@ def propose_candidate_strategy(
     use_llm: bool = False,
     model_id: Optional[str] = None,
     ollama_endpoint: str = "http://127.0.0.1:11434",
+    request_timeout_sec: float = 8.0,
 ) -> Tuple[PaperPipelineStrategy, str, str]:
     """
     Proposes a candidate `PaperPipelineStrategy` using optional local Ollama (`use_llm=True`)
@@ -1010,6 +1094,7 @@ def propose_candidate_strategy(
             iteration=iteration,
             model_id=model_id,
             ollama_endpoint=ollama_endpoint,
+            request_timeout_sec=request_timeout_sec,
         )
         if llm_prop is not None:
             return llm_prop
@@ -1118,10 +1203,17 @@ def run_autoresearch_paper_pipeline(
         history_records.append(rec)
         return rec
 
+    # Run-scoped deterministic verification cache (prevents cross-run cache leaks while avoiding redundant subprocesses)
+    run_verify_cache: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+    run_cache_lock = threading.Lock()
+
     # Iteration 0: Baseline evaluation
     t0 = time.perf_counter()
     baseline_eval = evaluate_paper_pipeline_strategy(
-        best_strategy, benchmark_iterations=benchmark_iterations
+        best_strategy,
+        benchmark_iterations=benchmark_iterations,
+        verify_cache=run_verify_cache,
+        cache_lock=run_cache_lock,
     )
     baseline_score = float(baseline_eval["pipeline_score"])
     best_score = baseline_score
@@ -1154,6 +1246,7 @@ def run_autoresearch_paper_pipeline(
         driver = "deterministic_seeded_mutator"
         hypothesis = "Candidate mutation"
         try:
+            rem_budget = max(0.5, budget_secs - elapsed)
             cand_strategy, driver, hypothesis = propose_candidate_strategy(
                 best_strategy=best_strategy,
                 last_eval=best_eval,
@@ -1161,10 +1254,14 @@ def run_autoresearch_paper_pipeline(
                 seed=seed,
                 use_llm=use_llm,
                 model_id=model_id,
+                request_timeout_sec=min(6.0, rem_budget * 0.4),
             )
             cand_strategy.validate()
             cand_eval = evaluate_paper_pipeline_strategy(
-                cand_strategy, benchmark_iterations=benchmark_iterations
+                cand_strategy,
+                benchmark_iterations=benchmark_iterations,
+                verify_cache=run_verify_cache,
+                cache_lock=run_cache_lock,
             )
             delta = float(cand_eval["pipeline_score"]) - best_score
             if cand_eval["gate_passed"] and delta > 0.05:
