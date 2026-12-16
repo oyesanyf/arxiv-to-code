@@ -13,12 +13,17 @@ Implements Phase 1 of the paper-specific synthesis pipeline:
      URLs and optionally queries GitHub API for license/language metadata when online.
   4. Structured `PaperSpecification` extraction:
      - Loads curated/offline golden spec fixtures when present.
-     - Otherwise performs deterministic section-grounded structural extraction (without
-       calling an LLM), attaching a `SectionCitation` to each extracted `AlgorithmStep`
-       (and validating all non-null `AlgorithmStep`, `Assumption`, `IOSpec`, and
-       `ParameterSpec` citations via `validate_spec_citations`). Emits explicit
-       `MISS-SPEC-DETAILS` when no executable pseudocode or equation is extracted for an
-       unknown paper.
+     - When `use_llm=True` (opt-in, or via `extract_paper_specification_with_llm` /
+       `--extract-spec-llm`), runs chunked structured-JSON LLM extraction against local
+       Ollama routed via `DynaRotModelRouter` (or explicit `llm_endpoint` / `llm_model`),
+       with strict schema parsing, verbatim quote & section-ID citation validation via
+       `validate_spec_citations`, and deterministic `provenance_label = "proposed_mitigation"`
+       enforcement for `attack_only` papers.
+     - When `use_llm=False`, offline (`ARXIV_TO_CODE_OFFLINE=1`), Ollama is unavailable, or
+       no valid cited steps survive strict parsing/citation validation, falls back cleanly
+       to deterministic section-grounded structural extraction and emits explicit
+       `MISS-SPEC-DETAILS` (yielding `no_detector_implemented` downstream) when no
+       executable pseudocode or equation is extracted for an unknown paper.
      - Records `MissingRequirement` entries when critical details are absent (e.g., model
        weights, attention-map hooks, abstract-only input) and sets `implementability` to
        `"partial"` or `"unsupported"` rather than fabricating details.
@@ -40,8 +45,15 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .dynarot import (
+    DynaRotModelRouter,
+    build_no_proxy_opener,
+    is_model_installed,
+    is_synthesis_chat_model,
+    sanitize_model_tag,
+)
 from .langextract_engine import (
     BLOCKED_REPO_URLS,
     VERIFIED_REPO_ALLOWLIST,
@@ -52,15 +64,34 @@ from .langextract_engine import (
 )
 from .models import (
     AlgorithmStep,
+    Assumption,
     AuthorRepoInfo,
     IOSpec,
     MissingRequirement,
     PaperSpecification,
+    ParameterSpec,
     SectionCitation,
+    VALID_PAPER_ROLES,
 )
 
 DEFAULT_FIXTURE_SPEC_DIR: Path = Path(__file__).resolve().parents[2] / "eval_suites" / "specs"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+CANONICAL_CONTROL_IDS: frozenset[str] = frozenset(
+    {
+        "ctrl_unauthorized_tool_use",
+        "ctrl_data_exfiltration",
+        "ctrl_multistep_escalation",
+        "ctrl_indirect_prompt_injection",
+    }
+)
+_SKIP_SECTION_HEADING_RE = re.compile(
+    r"^(?:references|bibliography|acknowledg(?:e?ments?)|ethics(?:\s+statement)?|broader\s+impact|reproducibility\s+checklist)\b",
+    flags=re.IGNORECASE,
+)
+_METHOD_HEADING_RE = re.compile(
+    r"\b(?:method|methodology|approach|algorithm|design|architecture|system|model|defense|protocol|formulation|threat|security|policy|mechanism|sanitiz|overview|preliminar|framework|implementation|detection|calibration)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def _is_offline() -> bool:
@@ -662,7 +693,698 @@ def validate_spec_citations(
     return issues
 
 
-def extract_paper_specification(
+def _render_section_for_chunk(sec: ParsedSection) -> str:
+    parts = [f"=== [{sec.section_id}] {sec.heading} ==="]
+    if sec.body.strip():
+        parts.append(sec.body.strip())
+    if sec.algorithms:
+        parts.append("[EXTRACTED ALGORITHMS]\n" + "\n".join(f"- {a}" for a in sec.algorithms[:5]))
+    if sec.equations:
+        parts.append("[EXTRACTED EQUATIONS]\n" + "\n".join(f"- {e}" for e in sec.equations[:8]))
+    return "\n".join(parts)
+
+
+def chunk_paper_sections(
+    sections: Sequence[ParsedSection],
+    *,
+    max_chunk_chars: int = 10_000,
+    max_chunks: int = 8,
+) -> Tuple[List[List[ParsedSection]], int]:
+    """Packs parsed sections into bounded character chunks without truncating to `[:4000]`.
+
+    Oversized sections are split along paragraph/line boundaries so every section retains
+    its `section_id` and `heading`. If the total number of chunks exceeds `max_chunks`,
+    chunks containing algorithms, equations, or method headings are prioritized while
+    preserving original paper reading order.
+
+    Returns `(selected_chunks, dropped_chunk_count)`.
+    """
+    budget = max(1_000, int(max_chunk_chars))
+    limit = max(1, int(max_chunks))
+
+    units: List[ParsedSection] = []
+    for sec in sections:
+        if not sec.body.strip() and not sec.equations and not sec.algorithms:
+            continue
+        if _SKIP_SECTION_HEADING_RE.match(sec.heading.strip()) and not sec.equations and not sec.algorithms:
+            continue
+        rendered = _render_section_for_chunk(sec)
+        if len(rendered) <= budget:
+            units.append(sec)
+            continue
+
+        # Split oversized section while respecting `budget` for algorithms/equations as well as body
+        # (and preserving sections whose body is empty but carry algorithms/equations).
+        header_line = f"=== [{sec.section_id}] {sec.heading} ==="
+        header_overhead = len(header_line) + 1
+        extra_budget = max(120, budget - header_overhead)
+
+        def _extra_block_len(u_algos: Sequence[str], u_eqs: Sequence[str]) -> int:
+            total = 0
+            if u_algos:
+                total += 1 + len("[EXTRACTED ALGORITHMS]") + sum(len(f"\n- {a}") for a in u_algos)
+            if u_eqs:
+                total += 1 + len("[EXTRACTED EQUATIONS]") + sum(len(f"\n- {e}") for e in u_eqs)
+            return total
+
+        extra_batches: List[Tuple[List[str], List[str]]] = []
+        b_algos: List[str] = []
+        b_eqs: List[str] = []
+        for kind_key, items_raw in (("a", sec.algorithms[:5]), ("e", sec.equations[:8])):
+            label_len = len("[EXTRACTED ALGORITHMS]\n- ") if kind_key == "a" else len("[EXTRACTED EQUATIONS]\n- ")
+            max_item_len = max(80, extra_budget - label_len - 1)
+            for raw_item in items_raw:
+                item = raw_item[:max_item_len] if len(raw_item) > max_item_len else raw_item
+                cand_a = [*b_algos, item] if kind_key == "a" else b_algos
+                cand_e = [*b_eqs, item] if kind_key == "e" else b_eqs
+                if (b_algos or b_eqs) and _extra_block_len(cand_a, cand_e) > extra_budget:
+                    extra_batches.append((b_algos, b_eqs))
+                    b_algos, b_eqs = ([item], []) if kind_key == "a" else ([], [item])
+                else:
+                    b_algos, b_eqs = cand_a, cand_e
+        if b_algos or b_eqs:
+            extra_batches.append((b_algos, b_eqs))
+
+        body = sec.body.strip()
+        if not body:
+            for u_algos, u_eqs in extra_batches:
+                units.append(
+                    ParsedSection(
+                        section_id=sec.section_id,
+                        heading=sec.heading,
+                        body="",
+                        char_start=sec.char_start,
+                        char_end=sec.char_end,
+                        is_appendix=sec.is_appendix,
+                        equations=u_eqs,
+                        algorithms=u_algos,
+                    )
+                )
+            continue
+
+        base_slice_budget = max(200, budget - header_overhead)
+        cursor = 0
+        part_idx = 0
+        while cursor < len(body):
+            u_algos_p: List[str] = []
+            u_eqs_p: List[str] = []
+            cur_budget = base_slice_budget
+            if part_idx == 0 and extra_batches:
+                first_cost = _extra_block_len(*extra_batches[0])
+                avail_with_extra = budget - header_overhead - first_cost
+                if avail_with_extra >= min(400, len(body)):
+                    u_algos_p, u_eqs_p = extra_batches.pop(0)
+                    cur_budget = max(1, avail_with_extra)
+
+            end = min(len(body), cursor + cur_budget)
+            if end < len(body):
+                split_at = body.rfind("\n\n", cursor + cur_budget // 2, end)
+                if split_at == -1:
+                    split_at = body.rfind("\n", cursor + cur_budget // 2, end)
+                if split_at == -1:
+                    split_at = body.rfind(". ", cursor + cur_budget // 2, end)
+                    if split_at != -1:
+                        split_at += 1
+                if split_at != -1 and split_at > cursor:
+                    end = split_at
+            chunk_body = body[cursor:end].strip()
+            if chunk_body:
+                units.append(
+                    ParsedSection(
+                        section_id=sec.section_id,
+                        heading=sec.heading,
+                        body=chunk_body,
+                        char_start=sec.char_start + cursor,
+                        char_end=sec.char_start + end,
+                        is_appendix=sec.is_appendix,
+                        equations=u_eqs_p,
+                        algorithms=u_algos_p,
+                    )
+                )
+                if part_idx == 0 and extra_batches:
+                    for ov_a, ov_e in extra_batches:
+                        units.append(
+                            ParsedSection(
+                                section_id=sec.section_id,
+                                heading=sec.heading,
+                                body="",
+                                char_start=sec.char_start,
+                                char_end=sec.char_end,
+                                is_appendix=sec.is_appendix,
+                                equations=ov_e,
+                                algorithms=ov_a,
+                            )
+                        )
+                    extra_batches.clear()
+                part_idx += 1
+            cursor = max(end, cursor + 1)
+            while cursor < len(body) and body[cursor].isspace():
+                cursor += 1
+
+    if not units:
+        return [], 0
+
+    chunks: List[List[ParsedSection]] = []
+    cur: List[ParsedSection] = []
+    cur_len = 0
+    for unit in units:
+        ulen = len(_render_section_for_chunk(unit))
+        if cur and cur_len + ulen + 2 > budget:
+            chunks.append(cur)
+            cur = [unit]
+            cur_len = ulen
+        else:
+            sep = 2 if cur else 0
+            cur.append(unit)
+            cur_len += ulen + sep
+    if cur:
+        chunks.append(cur)
+
+    if len(chunks) <= limit:
+        return chunks, 0
+
+    def _chunk_priority(idx_chunk: Tuple[int, List[ParsedSection]]) -> Tuple[int, int]:
+        idx, secs = idx_chunk
+        # Aggregate per-chunk maxima (not raw sums) so many tiny appendix proof subsections
+        # cannot outrank a single main-body Method/Algorithm section.
+        has_algo = any(bool(s.algorithms) for s in secs)
+        has_eq = any(bool(s.equations) for s in secs)
+        has_method = any(bool(_METHOD_HEADING_RE.search(s.heading)) for s in secs)
+        has_main = any(not s.is_appendix for s in secs)
+        all_appendix = all(s.is_appendix for s in secs)
+        score = (
+            (8 if has_algo else 0)
+            + (5 if has_method else 0)
+            + (4 if has_eq else 0)
+            + (4 if has_main else 0)
+            - (2 if all_appendix else 0)
+        )
+        return (score, -idx)
+
+    ranked = sorted(enumerate(chunks), key=_chunk_priority, reverse=True)
+    chosen_indices = sorted(idx for idx, _ in ranked[:limit])
+    return [chunks[i] for i in chosen_indices], len(chunks) - limit
+
+
+def _parse_strict_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Parses a strict JSON object from an LLM response (stripping think tags/fences only)."""
+    if not raw_text or not isinstance(raw_text, str):
+        return None
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    for fence in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE):
+        try:
+            parsed_f = json.loads(fence.group(1).strip())
+            if isinstance(parsed_f, dict):
+                return parsed_f
+        except json.JSONDecodeError:
+            continue
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", cleaned):
+        try:
+            obj, _ = decoder.raw_decode(cleaned, m.start())
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _resolve_spec_llm_target(
+    endpoint: Optional[str],
+    model: Optional[str],
+    *,
+    router: Optional[DynaRotModelRouter] = None,
+    probe_timeout_sec: float = 1.5,
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Resolves `(ollama_endpoint, model_tag, reason)` for LLM spec extraction."""
+    if _is_offline():
+        return None, None, "offline_mode"
+
+    eff_endpoint = (
+        str(endpoint).strip()
+        if endpoint is not None and str(endpoint).strip()
+        else os.environ.get("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434"
+    )
+    if model is not None and str(model).strip():
+        return eff_endpoint, sanitize_model_tag(str(model).strip()), "explicit_model"
+
+    try:
+        eff_router = router if router is not None else DynaRotModelRouter(endpoint=eff_endpoint, probe_timeout_sec=probe_timeout_sec)
+        decision = eff_router.route(
+            prompt=(
+                "Extract structured JSON PaperSpecification with section-cited algorithm steps, "
+                "equations, parameters, assumptions, and missing requirements from an arXiv paper."
+            )
+        )
+    except Exception as exc:
+        return None, None, f"dynarot_error:{type(exc).__name__}"
+
+    installed = list(decision.installed_ollama_models or [])
+    if not installed:
+        return None, None, "ollama_unavailable"
+
+    for cand in (
+        decision.calibrated_installed_model,
+        decision.primary_model,
+        decision.openevolve_fast_mutation_model,
+    ):
+        if cand and is_model_installed(cand, installed) and is_synthesis_chat_model(cand):
+            return eff_endpoint, sanitize_model_tag(cand), "dynarot_routed"
+
+    for tag in installed:
+        if is_synthesis_chat_model(tag):
+            return eff_endpoint, sanitize_model_tag(tag), "dynarot_installed_fallback"
+
+    return None, None, "no_installed_chat_model"
+
+
+def _invoke_ollama_spec_json(
+    endpoint: str,
+    model_tag: str,
+    prompt: str,
+    timeout_sec: float = 60.0,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Calls local Ollama `/api/generate` (with `/api/chat` fallback) in strict JSON mode."""
+    base_ep = str(endpoint or "").strip().rstrip("/")
+    for suffix in ("/api/generate", "/api/chat"):
+        if base_ep.lower().endswith(suffix):
+            base_ep = base_ep[: -len(suffix)].rstrip("/")
+            break
+    if not base_ep.lower().startswith(("http://", "https://")):
+        return None, "ollama_invalid_endpoint"
+
+    clean_model = sanitize_model_tag(model_tag)
+    is_reasoning = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
+    opener = build_no_proxy_opener()
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "ArxivToCode-SpecExtractor/1.0",
+    }
+
+    num_ctx = min(8192, max(4096, (len(prompt) // 3) + 1600))
+    num_predict = 1200
+
+    def _call_chat() -> Tuple[Optional[Dict[str, Any]], str]:
+        chat_url = f"{base_ep}/api/chat"
+        chat_body: Dict[str, Any] = {
+            "model": clean_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": num_ctx},
+        }
+        if is_reasoning:
+            chat_body["think"] = False
+        try:
+            chat_req = urllib.request.Request(
+                chat_url,
+                data=json.dumps(chat_body).encode("utf-8"),
+                method="POST",
+                headers=headers,
+            )
+            with opener.open(chat_req, timeout=max(1.0, float(timeout_sec))) as resp:
+                if resp.status != 200:
+                    return None, f"ollama_chat_http_{resp.status}"
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            msg = body.get("message") or {}
+            raw = str(msg.get("content", "")).strip()
+            parsed = _parse_strict_json_object(raw)
+            return (parsed, "ok") if parsed is not None else (None, "json_parse_error")
+        except TimeoutError:
+            return None, "ollama_timeout"
+        except urllib.error.HTTPError as exc:
+            return None, f"ollama_chat_http_{exc.code}"
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                return None, "ollama_timeout"
+            return None, f"ollama_url_error:{type(exc.reason).__name__}"
+        except Exception as exc:
+            return None, f"ollama_error:{type(exc).__name__}"
+
+    gen_url = f"{base_ep}/api/generate"
+    gen_body: Dict[str, Any] = {
+        "model": clean_model,
+        "prompt": prompt,
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": num_ctx},
+    }
+    if is_reasoning:
+        gen_body["think"] = False
+
+    try:
+        req = urllib.request.Request(
+            gen_url,
+            data=json.dumps(gen_body).encode("utf-8"),
+            method="POST",
+            headers=headers,
+        )
+        with opener.open(req, timeout=max(1.0, float(timeout_sec))) as resp:
+            if resp.status != 200:
+                return None, f"ollama_http_{resp.status}"
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = str(body.get("response", "")).strip()
+        if not raw:
+            return _call_chat()
+        parsed = _parse_strict_json_object(raw)
+        if parsed is None:
+            return _call_chat()
+        return parsed, "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            return _call_chat()
+        return None, f"ollama_http_{exc.code}"
+    except TimeoutError:
+        return None, "ollama_timeout"
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            return None, "ollama_timeout"
+        return None, f"ollama_url_error:{type(exc.reason).__name__}"
+    except Exception as exc:
+        return None, f"ollama_error:{type(exc).__name__}"
+
+
+def _build_chunk_extraction_prompt(
+    arxiv_id: str,
+    title: str,
+    chunk: Sequence[ParsedSection],
+    chunk_idx: int,
+    total_chunks: int,
+) -> str:
+    allowed_ids = list(dict.fromkeys(s.section_id for s in chunk))
+    body_text = "\n\n".join(_render_section_for_chunk(s) for s in chunk)
+    return (
+        "You are a strict, evidence-grounded research-paper specification extractor.\n"
+        f"Paper: arXiv:{arxiv_id} — {title}\n"
+        f"Chunk: {chunk_idx}/{total_chunks}\n"
+        f"ALLOWED_SECTION_IDS: {', '.join(allowed_ids)}\n\n"
+        "RULES (MUST FOLLOW):\n"
+        "1. Return ONLY a single JSON object matching the schema below.\n"
+        "2. Extract ONLY algorithms, equations, inputs, outputs, parameters, assumptions, and missing requirements "
+        "explicitly supported by the provided text. Never fabricate details or equations.\n"
+        "3. Every `section_id` in `algorithm_steps` and `assumptions` MUST be one of ALLOWED_SECTION_IDS.\n"
+        "4. Every `quote` in `algorithm_steps` and `assumptions` MUST be copied VERBATIM (20 to 160 characters, "
+        "exact substring) from the provided section text.\n"
+        "5. If the paper only describes attacks (e.g., breaking defenses without proposing one), set "
+        "`paper_role_hint` to \"attack_only\".\n"
+        "6. If the method requires neural model weights, transformer attention hooks, or fine-tuning unavailable "
+        "in standalone Python stdlib, add a `missing_information` entry with `blocks_faithful_impl: true`.\n"
+        "7. `candidate_controls` may ONLY contain values from: "
+        "[\"ctrl_unauthorized_tool_use\", \"ctrl_data_exfiltration\", \"ctrl_multistep_escalation\", \"ctrl_indirect_prompt_injection\"].\n"
+        "8. If this chunk has no algorithmic details, return empty arrays `[]`.\n\n"
+        "JSON SCHEMA:\n"
+        "{\n"
+        '  "paper_role_hint": "defense" | "attack_only" | "benchmark_eval" | "framework" | "other" | null,\n'
+        '  "inputs": [{"name": "str", "type_desc": "str", "description": "str", "section_id": "str|null", "quote": "str"}],\n'
+        '  "outputs": [{"name": "str", "type_desc": "str", "description": "str", "section_id": "str|null", "quote": "str"}],\n'
+        '  "algorithm_steps": [{"step_id": "S1", "description": "str", "pseudocode_or_equation": "str", "section_id": "str", "quote": "verbatim str"}],\n'
+        '  "parameters": [{"name": "str", "default_value": null, "domain": "str", "description": "str", "section_id": "str|null", "quote": "str"}],\n'
+        '  "assumptions": [{"assumption_id": "A1", "statement": "str", "section_id": "str", "quote": "verbatim str"}],\n'
+        '  "missing_information": [{"requirement_id": "MISS-...", "description": "str", "impact": "str", "blocks_faithful_impl": true}],\n'
+        '  "candidate_indicators": ["multi_token_technical_indicator"],\n'
+        '  "candidate_controls": ["ctrl_unauthorized_tool_use"]\n'
+        "}\n\n"
+        "PAPER TEXT:\n"
+        f"{body_text}\n"
+    )
+
+
+def _resolve_known_section(
+    raw_sec_id: str,
+    section_lookup: Dict[str, ParsedSection],
+) -> Optional[ParsedSection]:
+    norm = raw_sec_id.lower().strip()
+    if not norm:
+        return None
+    if norm in section_lookup:
+        return section_lookup[norm]
+    parts = norm.split(".")
+    while len(parts) > 1:
+        parts.pop()
+        anc = ".".join(parts)
+        if anc in section_lookup:
+            return section_lookup[anc]
+    for key, sec in section_lookup.items():
+        if key.startswith(norm + "."):
+            return sec
+    return None
+
+
+def _verify_verbatim_quote(
+    raw_quote: str,
+    full_norm_lc: str,
+    *,
+    require_verbatim: bool,
+) -> Optional[str]:
+    q_norm = re.sub(r"\s+", " ", str(raw_quote or "")).strip()
+    if len(q_norm) < 8:
+        return None
+    if not require_verbatim:
+        return q_norm[:280]
+    if q_norm.lower() in full_norm_lc:
+        return q_norm[:280]
+    stripped = q_norm.strip("\"'` ")
+    if len(stripped) >= 8 and stripped.lower() in full_norm_lc:
+        return stripped[:280]
+    return None
+
+
+def _sanitize_spec_id(raw: Any, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "_", str(raw or "")).strip("_")
+    return cleaned[:48] if cleaned else fallback
+
+
+def _opt_str(val: Any) -> str:
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _parse_chunk_extraction_payload(
+    payload: Dict[str, Any],
+    *,
+    section_lookup: Dict[str, ParsedSection],
+    full_norm_lc: str,
+    require_verbatim_quotes: bool,
+    chunk_idx: int,
+    clean_slug: str,
+) -> Dict[str, Any]:
+    """Strictly parses and citation-validates a single chunk's LLM JSON payload."""
+    role_hint: Optional[str] = None
+    raw_role = payload.get("paper_role_hint")
+    if isinstance(raw_role, str) and raw_role.strip() in VALID_PAPER_ROLES:
+        role_hint = raw_role.strip()
+
+    def _opt_citation(item: Dict[str, Any]) -> Optional[SectionCitation]:
+        raw_sid = item.get("section_id")
+        if not isinstance(raw_sid, str) or not raw_sid.strip():
+            return None
+        sec = _resolve_known_section(raw_sid, section_lookup)
+        if sec is None:
+            return None
+        raw_q_val = item.get("quote")
+        raw_q = raw_q_val if isinstance(raw_q_val, str) else ""
+        verified_q = _verify_verbatim_quote(raw_q, full_norm_lc, require_verbatim=require_verbatim_quotes) or ""
+        return SectionCitation(
+            section_id=sec.section_id,
+            heading=sec.heading,
+            quote=verified_q,
+            char_start=sec.char_start,
+            char_end=sec.char_end,
+        )
+
+    inputs: List[IOSpec] = []
+    if isinstance(payload.get("inputs"), list):
+        for item in payload["inputs"]:
+            if not isinstance(item, dict):
+                continue
+            name = _opt_str(item.get("name"))
+            if not name:
+                continue
+            inputs.append(
+                IOSpec(
+                    name=name[:80],
+                    type_desc=(_opt_str(item.get("type_desc")) or "Any")[:120],
+                    description=_opt_str(item.get("description"))[:400],
+                    citation=_opt_citation(item),
+                )
+            )
+
+    outputs: List[IOSpec] = []
+    if isinstance(payload.get("outputs"), list):
+        for item in payload["outputs"]:
+            if not isinstance(item, dict):
+                continue
+            name = _opt_str(item.get("name"))
+            if not name:
+                continue
+            outputs.append(
+                IOSpec(
+                    name=name[:80],
+                    type_desc=(_opt_str(item.get("type_desc")) or "Any")[:120],
+                    description=_opt_str(item.get("description"))[:400],
+                    citation=_opt_citation(item),
+                )
+            )
+
+    steps: List[AlgorithmStep] = []
+    rejected_steps = 0
+    if isinstance(payload.get("algorithm_steps"), list):
+        for idx, item in enumerate(payload["algorithm_steps"], start=1):
+            if not isinstance(item, dict):
+                rejected_steps += 1
+                continue
+            desc = str(item.get("description", "")).strip() if isinstance(item.get("description"), str) else ""
+            pseudo = (
+                str(item.get("pseudocode_or_equation", "")).strip()
+                if isinstance(item.get("pseudocode_or_equation"), str)
+                else ""
+            )
+            raw_sid_val = item.get("section_id")
+            raw_q_val = item.get("quote")
+            raw_sid = raw_sid_val if isinstance(raw_sid_val, str) else ""
+            raw_q = raw_q_val if isinstance(raw_q_val, str) else ""
+            sec = _resolve_known_section(raw_sid, section_lookup)
+            quote = _verify_verbatim_quote(raw_q, full_norm_lc, require_verbatim=require_verbatim_quotes)
+            if not desc or sec is None or quote is None:
+                rejected_steps += 1
+                continue
+            sid = _sanitize_spec_id(item.get("step_id"), f"LLM-C{chunk_idx}-S{idx}")
+            steps.append(
+                AlgorithmStep(
+                    step_id=sid,
+                    description=desc[:500],
+                    pseudocode_or_equation=pseudo[:800],
+                    citation=SectionCitation(
+                        section_id=sec.section_id,
+                        heading=sec.heading,
+                        quote=quote,
+                        char_start=sec.char_start,
+                        char_end=sec.char_end,
+                    ),
+                )
+            )
+
+    parameters: List[ParameterSpec] = []
+    if isinstance(payload.get("parameters"), list):
+        for item in payload["parameters"]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip() if isinstance(item.get("name"), str) else ""
+            if not name:
+                continue
+            default_val = item.get("default_value")
+            if not isinstance(default_val, (str, int, float, bool, type(None))):
+                default_val = None
+            parameters.append(
+                ParameterSpec(
+                    name=name[:80],
+                    default_value=default_val,
+                    domain=_opt_str(item.get("domain"))[:120],
+                    description=_opt_str(item.get("description"))[:400],
+                    citation=_opt_citation(item),
+                )
+            )
+
+    assumptions: List[Assumption] = []
+    rejected_assumptions = 0
+    if isinstance(payload.get("assumptions"), list):
+        for idx, item in enumerate(payload["assumptions"], start=1):
+            if not isinstance(item, dict):
+                rejected_assumptions += 1
+                continue
+            stmt = str(item.get("statement", "")).strip() if isinstance(item.get("statement"), str) else ""
+            raw_sid_val = item.get("section_id")
+            raw_q_val = item.get("quote")
+            raw_sid = raw_sid_val if isinstance(raw_sid_val, str) else ""
+            raw_q = raw_q_val if isinstance(raw_q_val, str) else ""
+            sec = _resolve_known_section(raw_sid, section_lookup)
+            quote = _verify_verbatim_quote(raw_q, full_norm_lc, require_verbatim=require_verbatim_quotes)
+            if not stmt or sec is None or quote is None:
+                rejected_assumptions += 1
+                continue
+            aid = _sanitize_spec_id(item.get("assumption_id"), f"LLM-C{chunk_idx}-A{idx}")
+            assumptions.append(
+                Assumption(
+                    assumption_id=aid,
+                    statement=stmt[:400],
+                    citation=SectionCitation(
+                        section_id=sec.section_id,
+                        heading=sec.heading,
+                        quote=quote,
+                        char_start=sec.char_start,
+                        char_end=sec.char_end,
+                    ),
+                )
+            )
+
+    missing_items: List[MissingRequirement] = []
+    if isinstance(payload.get("missing_information"), list):
+        for idx, item in enumerate(payload["missing_information"], start=1):
+            if not isinstance(item, dict):
+                continue
+            desc = str(item.get("description", "")).strip() if isinstance(item.get("description"), str) else ""
+            if not desc:
+                continue
+            rid = _sanitize_spec_id(item.get("requirement_id"), f"MISS-LLM-C{chunk_idx}-{idx}")
+            if not rid.upper().startswith("MISS-"):
+                rid = f"MISS-{rid}"
+            impact = str(item.get("impact", "")).strip() if isinstance(item.get("impact"), str) else ""
+            blocks_val = item.get("blocks_faithful_impl")
+            blocks = blocks_val if isinstance(blocks_val, bool) else True
+            missing_items.append(
+                MissingRequirement(
+                    requirement_id=rid[:64],
+                    description=desc[:400],
+                    impact=impact[:400] or "Requires external detail before faithful standalone execution.",
+                    blocks_faithful_impl=blocks,
+                )
+            )
+
+    indicators: List[str] = []
+    if isinstance(payload.get("candidate_indicators"), list):
+        for raw_ind in payload["candidate_indicators"]:
+            if not isinstance(raw_ind, str):
+                continue
+            tok = re.sub(r"\s+", " ", raw_ind).strip().lower()
+            if len(tok) < 6 or len(tok) > 120:
+                continue
+            if tok.startswith(f"arxiv_{clean_slug}_") or tok.startswith("arxiv_"):
+                continue
+            if not any(sep in tok for sep in (" ", "_", "-")):
+                continue
+            if tok not in indicators:
+                indicators.append(tok)
+
+    controls: List[str] = []
+    if isinstance(payload.get("candidate_controls"), list):
+        for raw_ctrl in payload["candidate_controls"]:
+            if isinstance(raw_ctrl, str) and raw_ctrl.strip() in CANONICAL_CONTROL_IDS:
+                cid = raw_ctrl.strip()
+                if cid not in controls:
+                    controls.append(cid)
+
+    return {
+        "role_hint": role_hint,
+        "inputs": inputs,
+        "outputs": outputs,
+        "algorithm_steps": steps,
+        "parameters": parameters,
+        "assumptions": assumptions,
+        "missing_information": missing_items,
+        "candidate_indicators": indicators,
+        "candidate_controls": controls,
+        "rejected_steps": rejected_steps,
+        "rejected_assumptions": rejected_assumptions,
+    }
+
+
+def _extract_spec_impl(
     paper: Dict[str, Any],
     *,
     parsed_doc: Optional[ParsedPaperDocument] = None,
@@ -670,25 +1392,41 @@ def extract_paper_specification(
     cache_dir: Optional[Path | str] = None,
     local_doc_path: Optional[Path | str] = None,
     fetch_full_text: bool = True,
-) -> PaperSpecification:
-    """
-    Extracts a structured `PaperSpecification` before code generation.
-
-    Prefers a verified fixture spec if available in `fixture_dir` (or the default
-    `eval_suites/specs/`), otherwise parses the full paper (or abstract fallback)
-    and produces an honest, section-cited specification recording explicit
-    `MissingRequirement` entries whenever details needed for faithful implementation
-    are absent.
-    """
+    use_llm: bool = False,
+    llm_endpoint: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    llm_timeout_sec: float = 60.0,
+    llm_max_chunk_chars: int = 10_000,
+    llm_max_chunks: int = 8,
+    llm_router: Optional[DynaRotModelRouter] = None,
+    llm_caller: Optional[Callable[[str, str, str, float], Tuple[Optional[Dict[str, Any]], str]]] = None,
+) -> Tuple[PaperSpecification, Dict[str, Any]]:
     raw_id = str(paper.get("arxiv_id", "custom"))
     clean_id = normalize_arxiv_id(raw_id) or raw_id
+    clean_slug = safe_slug(clean_id)
     title = str(paper.get("title", f"arXiv:{raw_id}"))
     authors = [str(a) for a in (paper.get("authors") or [])]
     summary = str(paper.get("summary", "") or "")
 
+    llm_meta: Dict[str, Any] = {
+        "enabled": bool(use_llm),
+        "status": "disabled",
+        "model": None,
+        "endpoint": None,
+        "chunks_total": 0,
+        "chunks_succeeded": 0,
+        "chunks_failed": 0,
+        "chunks_dropped": 0,
+        "rejected_steps": 0,
+        "rejected_assumptions": 0,
+        "fallback_used": False,
+        "citation_issues": [],
+    }
+
     fixture_spec = load_fixture_specification(clean_id, fixture_dir=fixture_dir)
     if fixture_spec is not None:
-        return fixture_spec
+        llm_meta["status"] = "fixture_loaded"
+        return fixture_spec, llm_meta
 
     doc = parsed_doc
     if doc is None and fetch_full_text:
@@ -711,13 +1449,12 @@ def extract_paper_specification(
             ),
         )
 
-    role = _classify_paper_role(title, summary, doc.full_text)
-    provenance = "proposed_mitigation" if role in ("attack_only", "benchmark_eval", "other") else "paper_supplied"
+    det_role = _classify_paper_role(title, summary, doc.full_text)
+    role = det_role
 
     repo_urls = list(doc.discovered_repo_urls)
     if paper.get("code_repo_url") and paper["code_repo_url"] not in repo_urls:
         repo_urls.insert(0, str(paper["code_repo_url"]))
-    author_repo = inspect_author_repo(repo_urls, clean_id=clean_id, paper_role=role)
 
     missing: List[MissingRequirement] = []
     if doc.full_text_source == "abstract_only":
@@ -741,43 +1478,220 @@ def extract_paper_specification(
             )
         )
 
-    steps: List[AlgorithmStep] = []
-    for sec in doc.sections:
-        if sec.algorithms or sec.equations or any(
-            kw in sec.heading.lower() for kw in ("method", "approach", "algorithm", "design", "architecture", "system", "model", "defense")
-        ):
-            eq_or_alg = (sec.algorithms[0] if sec.algorithms else (sec.equations[0] if sec.equations else ""))
-            quote = re.sub(r"\s+", " ", sec.body[:220]).strip() or sec.heading
-            steps.append(
-                AlgorithmStep(
-                    step_id=f"STEP-{len(steps) + 1}",
-                    description=f"Section '{sec.heading}' describes method/formulation requiring manual or LLM-assisted refinement before execution.",
-                    pseudocode_or_equation=eq_or_alg,
-                    citation=SectionCitation(
-                        section_id=sec.section_id,
-                        heading=sec.heading,
-                        quote=quote,
-                        char_start=sec.char_start,
-                        char_end=sec.char_end,
-                    ),
+    default_inputs = [
+        IOSpec("action_request", "Dict[str, Any]", "Requested actor, session, tool/action, resource, domain, and payload.", None)
+    ]
+    default_outputs = [
+        IOSpec("verdict", "GateVerdict", "Allow/deny decision, evidence hash, provenance label, and detector status.", None)
+    ]
+    inputs: List[IOSpec] = list(default_inputs)
+    outputs: List[IOSpec] = list(default_outputs)
+    parameters: List[ParameterSpec] = []
+    assumptions: List[Assumption] = []
+    candidate_indicators: List[str] = []
+    candidate_controls: List[str] = []
+    llm_steps: List[AlgorithmStep] = []
+
+    if use_llm:
+        ep, chosen_model, route_reason = _resolve_spec_llm_target(
+            llm_endpoint,
+            llm_model,
+            router=llm_router,
+        )
+        llm_meta["endpoint"] = ep
+        llm_meta["model"] = chosen_model
+        if not ep or not chosen_model:
+            llm_meta["status"] = route_reason
+            llm_meta["fallback_used"] = True
+        else:
+            chunks, dropped = chunk_paper_sections(
+                doc.sections,
+                max_chunk_chars=llm_max_chunk_chars,
+                max_chunks=llm_max_chunks,
+            )
+            llm_meta["chunks_total"] = len(chunks)
+            llm_meta["chunks_dropped"] = dropped
+            if not chunks:
+                llm_meta["status"] = "no_chunks"
+                llm_meta["fallback_used"] = True
+            else:
+                caller = llm_caller if llm_caller is not None else _invoke_ollama_spec_json
+                full_norm_lc = re.sub(r"\s+", " ", lower_full)
+                require_verbatim = doc.full_text_source != "abstract_only"
+                seen_step_ids: set[str] = set()
+                seen_asm_ids: set[str] = set()
+                seen_in: set[str] = set()
+                seen_out: set[str] = set()
+                seen_param: set[str] = set()
+                base_missing_len = len(missing)
+                seen_miss: set[str] = {m.requirement_id for m in missing}
+                merged_in: List[IOSpec] = []
+                merged_out: List[IOSpec] = []
+                role_hints: List[str] = []
+                last_err = ""
+                fatal_statuses = frozenset(
+                    {
+                        "ollama_http_404",
+                        "ollama_invalid_endpoint",
+                        "ollama_url_error:ConnectionRefusedError",
+                        "ollama_url_error:gaierror",
+                    }
+                )
+
+                for cidx, chunk in enumerate(chunks, start=1):
+                    sec_lookup = {s.section_id.lower().strip(): s for s in chunk if s.section_id.strip()}
+                    prompt = _build_chunk_extraction_prompt(clean_id, title, chunk, cidx, len(chunks))
+                    parsed_obj, call_status = caller(ep, chosen_model, prompt, llm_timeout_sec)
+                    if parsed_obj is None:
+                        llm_meta["chunks_failed"] += 1
+                        last_err = call_status
+                        if call_status in fatal_statuses:
+                            break
+                        continue
+                    llm_meta["chunks_succeeded"] += 1
+                    chunk_res = _parse_chunk_extraction_payload(
+                        parsed_obj,
+                        section_lookup=sec_lookup,
+                        full_norm_lc=full_norm_lc,
+                        require_verbatim_quotes=require_verbatim,
+                        chunk_idx=cidx,
+                        clean_slug=clean_slug,
+                    )
+                    llm_meta["rejected_steps"] += int(chunk_res["rejected_steps"])
+                    llm_meta["rejected_assumptions"] += int(chunk_res["rejected_assumptions"])
+                    if chunk_res["role_hint"]:
+                        role_hints.append(str(chunk_res["role_hint"]))
+
+                    for io_i in chunk_res["inputs"]:
+                        k = io_i.name.lower()
+                        if k not in seen_in and len(merged_in) < 12:
+                            seen_in.add(k)
+                            merged_in.append(io_i)
+                    for io_o in chunk_res["outputs"]:
+                        k = io_o.name.lower()
+                        if k not in seen_out and len(merged_out) < 12:
+                            seen_out.add(k)
+                            merged_out.append(io_o)
+                    for st in chunk_res["algorithm_steps"]:
+                        if len(llm_steps) >= 24:
+                            break
+                        sid = st.step_id
+                        if sid in seen_step_ids:
+                            sid = f"C{cidx}-{sid}"
+                        if sid in seen_step_ids:
+                            sid = f"LLM-S{len(llm_steps) + 1}"
+                        seen_step_ids.add(sid)
+                        llm_steps.append(
+                            AlgorithmStep(
+                                step_id=sid,
+                                description=st.description,
+                                pseudocode_or_equation=st.pseudocode_or_equation,
+                                citation=st.citation,
+                            )
+                        )
+                    for prm in chunk_res["parameters"]:
+                        k = prm.name.lower()
+                        if k not in seen_param and len(parameters) < 20:
+                            seen_param.add(k)
+                            parameters.append(prm)
+                    for asm in chunk_res["assumptions"]:
+                        if len(assumptions) >= 16:
+                            break
+                        aid = asm.assumption_id
+                        if aid in seen_asm_ids:
+                            aid = f"C{cidx}-{aid}"
+                        if aid in seen_asm_ids:
+                            aid = f"LLM-A{len(assumptions) + 1}"
+                        seen_asm_ids.add(aid)
+                        assumptions.append(
+                            Assumption(
+                                assumption_id=aid,
+                                statement=asm.statement,
+                                citation=asm.citation,
+                            )
+                        )
+                    for mr in chunk_res["missing_information"]:
+                        if mr.requirement_id not in seen_miss and len(missing) < 16:
+                            seen_miss.add(mr.requirement_id)
+                            missing.append(mr)
+                    for ind in chunk_res["candidate_indicators"]:
+                        if ind not in candidate_indicators and len(candidate_indicators) < 16:
+                            candidate_indicators.append(ind)
+                    for ctrl in chunk_res["candidate_controls"]:
+                        if ctrl not in candidate_controls:
+                            candidate_controls.append(ctrl)
+
+                # Never downgrade attack_only; promote to attack_only if any chunk/title says so
+                if det_role == "attack_only" or "attack_only" in role_hints:
+                    role = "attack_only"
+                elif det_role == "other" and role_hints and llm_steps:
+                    role = role_hints[0]
+
+                if llm_meta["chunks_succeeded"] == 0:
+                    llm_meta["status"] = last_err or "ollama_unavailable"
+                    llm_meta["fallback_used"] = True
+                elif not llm_steps:
+                    llm_meta["status"] = "llm_no_valid_steps"
+                    llm_meta["fallback_used"] = True
+                    # Do not keep ungrounded LLM fields from chunks with zero surviving cited steps
+                    parameters.clear()
+                    assumptions.clear()
+                    candidate_indicators.clear()
+                    candidate_controls.clear()
+                    del missing[base_missing_len:]
+                else:
+                    llm_meta["status"] = "llm_extracted"
+                    if merged_in:
+                        inputs = merged_in
+                    if merged_out:
+                        outputs = merged_out
+
+    provenance = "proposed_mitigation" if role in ("attack_only", "benchmark_eval", "other") else "paper_supplied"
+    author_repo = inspect_author_repo(repo_urls, clean_id=clean_id, paper_role=role)
+
+    steps: List[AlgorithmStep]
+    if llm_steps:
+        steps = llm_steps
+    else:
+        steps = []
+        for sec in doc.sections:
+            if sec.algorithms or sec.equations or any(
+                kw in sec.heading.lower() for kw in ("method", "approach", "algorithm", "design", "architecture", "system", "model", "defense")
+            ):
+                eq_or_alg = (sec.algorithms[0] if sec.algorithms else (sec.equations[0] if sec.equations else ""))
+                quote = re.sub(r"\s+", " ", sec.body[:220]).strip() or sec.heading
+                steps.append(
+                    AlgorithmStep(
+                        step_id=f"STEP-{len(steps) + 1}",
+                        description=f"Section '{sec.heading}' describes method/formulation requiring manual or LLM-assisted refinement before execution.",
+                        pseudocode_or_equation=eq_or_alg,
+                        citation=SectionCitation(
+                            section_id=sec.section_id,
+                            heading=sec.heading,
+                            quote=quote,
+                            char_start=sec.char_start,
+                            char_end=sec.char_end,
+                        ),
+                    )
+                )
+                if len(steps) >= 8:
+                    break
+
+    if (not any(s.pseudocode_or_equation for s in steps)) or (use_llm and llm_meta["fallback_used"]):
+        if not any(m.requirement_id == "MISS-SPEC-DETAILS" for m in missing):
+            fb_suffix = f" (LLM fallback reason: {llm_meta['status']})." if llm_meta["fallback_used"] else "."
+            missing.append(
+                MissingRequirement(
+                    requirement_id="MISS-SPEC-DETAILS",
+                    description=f"No executable pseudocode or parameterized specification was extracted automatically for this paper{fb_suffix}",
+                    impact="Code generator will emit `no_detector_implemented` / `NotImplementedError` rather than inventing generic logic.",
+                    blocks_faithful_impl=True,
                 )
             )
-            if len(steps) >= 8:
-                break
-
-    if not any(s.pseudocode_or_equation for s in steps):
-        missing.append(
-            MissingRequirement(
-                requirement_id="MISS-SPEC-DETAILS",
-                description="No executable pseudocode or parameterized specification was extracted automatically for this paper.",
-                impact="Code generator will emit `no_detector_implemented` / `NotImplementedError` rather than inventing generic logic.",
-                blocks_faithful_impl=True,
-            )
-        )
 
     implementability = "unsupported" if any(m.blocks_faithful_impl for m in missing) else "partial"
 
-    return PaperSpecification(
+    spec = PaperSpecification(
         arxiv_id=clean_id,
         title=title,
         authors=authors,
@@ -785,20 +1699,107 @@ def extract_paper_specification(
         provenance_label=provenance,
         implementability=implementability,
         summary=summary[:1200],
-        inputs=[
-            IOSpec("action_request", "Dict[str, Any]", "Requested actor, session, tool/action, resource, domain, and payload.", None)
-        ],
-        outputs=[
-            IOSpec("verdict", "GateVerdict", "Allow/deny decision, evidence hash, provenance label, and detector status.", None)
-        ],
+        inputs=inputs,
+        outputs=outputs,
         algorithm_steps=steps,
-        parameters=[],
-        assumptions=[],
+        parameters=parameters,
+        assumptions=assumptions,
         missing_information=missing,
         author_repo=author_repo,
         source_sections_parsed=[f"{s.section_id}: {s.heading}" for s in doc.sections],
         full_text_source=doc.full_text_source,
+        candidate_indicators=candidate_indicators,
+        candidate_controls=candidate_controls,
     )
+    if spec.paper_role == "attack_only":
+        spec.provenance_label = "proposed_mitigation"
+    llm_meta["citation_issues"] = validate_spec_citations(spec, doc)
+    return spec, llm_meta
+
+
+def extract_paper_specification_with_llm(
+    paper: Dict[str, Any],
+    *,
+    parsed_doc: Optional[ParsedPaperDocument] = None,
+    fixture_dir: Optional[Path | str] = None,
+    cache_dir: Optional[Path | str] = None,
+    local_doc_path: Optional[Path | str] = None,
+    fetch_full_text: bool = True,
+    endpoint: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout_sec: float = 60.0,
+    max_chunk_chars: int = 10_000,
+    max_chunks: int = 8,
+    router: Optional[DynaRotModelRouter] = None,
+    llm_caller: Optional[Callable[[str, str, str, float], Tuple[Optional[Dict[str, Any]], str]]] = None,
+) -> Tuple[PaperSpecification, Dict[str, Any]]:
+    """Runs chunked structured-JSON LLM extraction against local Ollama and returns `(spec, metadata)`.
+
+    Falls back cleanly to deterministic extraction and `MISS-SPEC-DETAILS` when offline,
+    Ollama is unavailable, or no valid cited steps survive strict schema/citation validation.
+    """
+    return _extract_spec_impl(
+        paper,
+        parsed_doc=parsed_doc,
+        fixture_dir=fixture_dir,
+        cache_dir=cache_dir,
+        local_doc_path=local_doc_path,
+        fetch_full_text=fetch_full_text,
+        use_llm=True,
+        llm_endpoint=endpoint,
+        llm_model=model,
+        llm_timeout_sec=timeout_sec,
+        llm_max_chunk_chars=max_chunk_chars,
+        llm_max_chunks=max_chunks,
+        llm_router=router,
+        llm_caller=llm_caller,
+    )
+
+
+def extract_paper_specification(
+    paper: Dict[str, Any],
+    *,
+    parsed_doc: Optional[ParsedPaperDocument] = None,
+    fixture_dir: Optional[Path | str] = None,
+    cache_dir: Optional[Path | str] = None,
+    local_doc_path: Optional[Path | str] = None,
+    fetch_full_text: bool = True,
+    use_llm: bool = False,
+    llm_endpoint: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    llm_timeout_sec: float = 60.0,
+    llm_max_chunk_chars: int = 10_000,
+    llm_max_chunks: int = 8,
+    llm_router: Optional[DynaRotModelRouter] = None,
+) -> PaperSpecification:
+    """
+    Extracts a structured `PaperSpecification` before code generation.
+
+    Prefers a verified fixture spec if available in `fixture_dir` (or the default
+    `eval_suites/specs/`). When `use_llm=True` and online with local Ollama available
+    (routed via `DynaRotModelRouter` or explicit `llm_endpoint`/`llm_model`), performs
+    chunked structured-JSON extraction with strict schema parsing, verbatim citation
+    validation, and `attack_only -> proposed_mitigation` enforcement. Otherwise falls
+    back cleanly to deterministic section-grounded extraction and emits explicit
+    `MISS-SPEC-DETAILS` / `MissingRequirement` entries whenever details needed for
+    faithful implementation are absent.
+    """
+    spec, _ = _extract_spec_impl(
+        paper,
+        parsed_doc=parsed_doc,
+        fixture_dir=fixture_dir,
+        cache_dir=cache_dir,
+        local_doc_path=local_doc_path,
+        fetch_full_text=fetch_full_text,
+        use_llm=use_llm,
+        llm_endpoint=llm_endpoint,
+        llm_model=llm_model,
+        llm_timeout_sec=llm_timeout_sec,
+        llm_max_chunk_chars=llm_max_chunk_chars,
+        llm_max_chunks=llm_max_chunks,
+        llm_router=llm_router,
+    )
+    return spec
 
 
 def render_traceability_markdown(
@@ -926,11 +1927,14 @@ def render_traceability_markdown(
 
 
 __all__ = [
+    "CANONICAL_CONTROL_IDS",
     "DEFAULT_FIXTURE_SPEC_DIR",
     "ParsedPaperDocument",
     "ParsedSection",
+    "chunk_paper_sections",
     "extract_all_repo_urls",
     "extract_paper_specification",
+    "extract_paper_specification_with_llm",
     "fetch_and_parse_full_paper",
     "get_paper_cache_dir",
     "inspect_author_repo",

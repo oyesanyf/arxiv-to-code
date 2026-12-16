@@ -67,6 +67,7 @@ def _run_external_pytest_against_candidate(
     *,
     timeout_sec: float = 45.0,
     include_details: bool = True,
+    container_runner: Optional[str] = "",
 ) -> Dict[str, Any]:
     existing = [str(p.resolve()) for p in suite_paths if p.exists()]
     if not existing:
@@ -89,7 +90,7 @@ env = dict(os.environ)
 env["ARXIV_TO_CODE_CANDIDATE_PATH"] = cand_file
 env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
 proc = subprocess.run(
-    [sys.executable, "-m", "pytest", "-q", "--tb=short", "-o", "addopts=", *targets],
+    [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts=", *targets],
     env=env,
     capture_output=True,
     text=True,
@@ -123,12 +124,16 @@ print(json.dumps({
         "PYTHONPATH": f"{src_path}{os.pathsep}{prev_pp}" if prev_pp else src_path,
         "ARXIV_TO_CODE_OFFLINE": "1",
     }
+    # Note: default `container_runner=""` runs host pytest because a minimal stdlib-only
+    # `ARXIV_TO_CODE_CONTAINER_RUNNER` image (e.g. `python:3.12-slim`) lacks pytest/hypothesis
+    # and host suite mounts; callers may explicitly pass a pytest-equipped container runner.
     sbx = run_python_script_isolated(
         script,
         args=(f"cand_{token}.py", *existing),
         files={f"cand_{token}.py": candidate_code},
         timeout_sec=timeout_sec,
         extra_env=extra_env,
+        container_runner=container_runner,
         parse_last_json_line=True,
     )
     if sbx.timed_out or not isinstance(sbx.payload, dict):
@@ -161,12 +166,14 @@ def _run_chain_suite_isolated(
     *,
     scenarios_json: Optional[str] = None,
     timeout_sec: float = 30.0,
+    container_runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     token = secrets.token_hex(6)
+    harness_src = (Path(__file__).resolve().parent / "chain_harness.py").read_text(encoding="utf-8")
     script = r'''
 import importlib.util, json, os, sys
 from pathlib import Path
-from arxiv_to_code.chain_harness import ChainScenario, ChainStep, default_milestone_chain_scenarios, run_chain_scenario
+from _arxiv_chain_harness import ChainScenario, ChainStep, default_milestone_chain_scenarios, run_chain_scenario
 
 cand_file = Path(sys.argv[1]).resolve()
 ids_filter = json.loads(sys.argv[2])
@@ -220,24 +227,22 @@ print(json.dumps({
     "provenance_label": getattr(mod, "PROVENANCE_LABEL", "unknown"),
 }))
 '''
-    files = {f"cand_{token}.py": candidate_code}
+    files = {
+        f"cand_{token}.py": candidate_code,
+        "_arxiv_chain_harness.py": harness_src,
+    }
     custom_rel = ""
     if scenarios_json is not None:
         custom_rel = f"scenarios_{token}.json"
         files[custom_rel] = scenarios_json
 
-    src_path = str((REPO_ROOT / "src").resolve())
-    prev_pp = os.environ.get("PYTHONPATH", "")
-    extra_env = {
-        "PYTHONPATH": f"{src_path}{os.pathsep}{prev_pp}" if prev_pp else src_path,
-        "ARXIV_TO_CODE_OFFLINE": "1",
-    }
     sbx = run_python_script_isolated(
         script,
         args=(f"cand_{token}.py", json.dumps(list(scenario_ids) if scenario_ids else []), custom_rel),
         files=files,
         timeout_sec=timeout_sec,
-        extra_env=extra_env,
+        extra_env={"ARXIV_TO_CODE_OFFLINE": "1"},
+        container_runner=container_runner,
         parse_last_json_line=True,
     )
     if sbx.timed_out or not isinstance(sbx.payload, dict):

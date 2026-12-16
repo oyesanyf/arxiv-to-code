@@ -483,6 +483,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional model ID for Google langextract.extract() (e.g., 'qwen2.5:7b' for Ollama or 'gemini-2.5-flash' for Gemini)",
     )
+    g_extract.add_argument(
+        "--fetch-full-text",
+        action="store_true",
+        help="Download and cache full arXiv LaTeX/PDF source prior to PaperSpecification extraction (also via ARXIV_TO_CODE_FETCH_FULL_TEXT=1)",
+    )
+    g_extract.add_argument(
+        "--extract-spec-llm",
+        action="store_true",
+        help="Opt-in chunked structured-JSON PaperSpecification extraction via local Ollama (falls back deterministically when offline/unavailable)",
+    )
+    g_extract.add_argument(
+        "--spec-llm-model",
+        type=str,
+        default=None,
+        help="Optional explicit Ollama model tag for --extract-spec-llm (defaults to DynaRotModelRouter selection)",
+    )
 
     g_codegen = parser.add_argument_group("3. Paper-to-Python Production Code Synthesis & Defense Audit")
     g_codegen.add_argument(
@@ -1325,11 +1341,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 2
 
             # Phase 1: Extract structured PaperSpecification before generating code
+            use_spec_llm = bool(
+                args.extract_spec_llm
+                or os.environ.get("ARXIV_TO_CODE_EXTRACT_SPEC_LLM", "").strip().lower() in ("1", "true", "yes", "on")
+            )
             with spinner(f"Extracting PaperSpecification for arXiv:{item['arxiv_id']}", enabled=show_ui):
                 paper_spec = extract_paper_specification(
                     item,
                     local_doc_path=args.extract_doc if args.extract_doc else None,
-                    fetch_full_text=bool(args.extract_doc or os.environ.get("ARXIV_TO_CODE_FETCH_FULL_TEXT")),
+                    fetch_full_text=bool(
+                        args.fetch_full_text
+                        or args.extract_doc
+                        or use_spec_llm
+                        or os.environ.get("ARXIV_TO_CODE_FETCH_FULL_TEXT", "").strip().lower() in ("1", "true", "yes", "on")
+                    ),
+                    use_llm=use_spec_llm,
+                    llm_model=args.spec_llm_model,
                 )
 
             with spinner(f"Synthesizing Python code from PaperSpecification for arXiv:{item['arxiv_id']}", enabled=show_ui):

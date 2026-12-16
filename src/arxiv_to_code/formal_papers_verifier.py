@@ -631,7 +631,10 @@ class FormalPapersPeriodRegistry:
                     elan_home=elan_home,
                     min_free_ram_gb=min_free_ram_gb,
                 )
-                lean_info = get_lean_versions(elan_home=elan_home)
+                lean_info = get_lean_versions(
+                    elan_home=elan_home,
+                    cwd=local_pkg if local_pkg.is_dir() else None,
+                )
                 if lean_info["installed"]:
                     lake_bin = lean_info["binaries"]["lake"] or "lake"
                     env = build_lean_process_env(elan_home=elan_home)
@@ -1358,7 +1361,10 @@ def verify_generated_code_with_formal_papers(
                     script_checks["details"].append((p_lnt.stderr or p_lnt.stdout).strip()[:300])
 
         hw = detect_live_hardware()
-        lean_info = get_lean_versions(elan_home=elan_home)
+        lean_info = get_lean_versions(
+            elan_home=elan_home,
+            cwd=effective_spec_dir if effective_spec_dir.is_dir() else None,
+        )
         lean_build_res: Dict[str, Any] = {
             "executed": False,
             "passed": False,

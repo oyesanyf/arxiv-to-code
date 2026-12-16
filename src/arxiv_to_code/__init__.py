@@ -197,9 +197,18 @@ from .python_code_generator import (
     synthesize_production_code,
     synthesize_production_python_code,
 )
-from .sandbox_runner import ensure_exec_allowed, run_candidate_benchmark_isolated
+from .sandbox_runner import (
+    DEFAULT_DOCKER_CONTAINER_RUNNER,
+    build_docker_container_runner,
+    check_docker_available,
+    ensure_exec_allowed,
+    resolve_container_runner,
+    run_candidate_benchmark_isolated,
+)
 from .spec_extractor import (
+    chunk_paper_sections,
     extract_paper_specification,
+    extract_paper_specification_with_llm,
     fetch_and_parse_full_paper,
     render_traceability_markdown,
 )
@@ -218,6 +227,7 @@ __all__ = [
     "CodeVerificationReport",
     "ConfidenceIntervalMetric",
     "DAPOConfig",
+    "DEFAULT_DOCKER_CONTAINER_RUNNER",
     "DEFAULT_LEAN_TOOLCHAIN",
     "DEFAULT_STRATEGY_PATH",
     "DEFENSE_COUNTERMEASURE_SIGNATURES",
@@ -271,11 +281,14 @@ __all__ = [
     "auto_repair_generated_code",
     "build_default_operator_registry",
     "build_defect_diagnostic_summary",
+    "build_docker_container_runner",
     "build_immutable_benchmark_corpus",
     "build_lean_process_env",
     "build_rlvr_groups_from_worlds",
     "calculate_panel_batch_size",
     "calculate_provision_plan",
+    "check_docker_available",
+    "chunk_paper_sections",
     "compute_article_rank",
     "compute_dapo_surrogate_loss",
     "compute_dr_grpo_advantages",
@@ -309,6 +322,7 @@ __all__ = [
     "extract_evolve_block",
     "extract_grounded_breakouts",
     "extract_paper_specification",
+    "extract_paper_specification_with_llm",
     "extract_python_code_from_response",
     "extract_python_spec_parameters",
     "extract_text_from_document_path",
@@ -338,6 +352,7 @@ __all__ = [
     "pull_ollama_model_streaming",
     "rank_verification_report",
     "render_traceability_markdown",
+    "resolve_container_runner",
     "replace_evolve_block",
     "request_ollama_code_patch",
     "resolve_formal_papers_root",

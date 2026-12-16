@@ -262,3 +262,26 @@ options:
   --list-tools   Print JSON catalog of all 9 registered MCP tools and exit
   -V, --version  Show MCP server version and exit
 ```
+
+## Container Sandboxing, LLM Spec Extraction & External Held-Out Env Vars
+
+### Docker Sandbox Preset (`ARXIV_TO_CODE_CONTAINER_RUNNER`)
+To run untrusted candidate execution (`--evolve-llm`, `--rl-llm`, `--auto-repair`, `run_candidate_benchmark_isolated`, and chain harness scenarios) inside a hardened Docker container **without** passing `--allow-unsandboxed-exec`, set `ARXIV_TO_CODE_CONTAINER_RUNNER` (or generate the string via `arxiv_to_code.build_docker_container_runner()`):
+
+```powershell
+$env:ARXIV_TO_CODE_CONTAINER_RUNNER = 'docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop=ALL --security-opt=no-new-privileges --memory=256m --pids-limit=64 --cpus=1.0 -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONIOENCODING=utf-8 -v "{workdir}:/work:rw" -w /work python:3.12-slim'
+```
+
+Notes:
+- `{workdir}` is expanded automatically to each run's isolated temporary directory (using forward slashes on Windows for Docker/Podman/nerdctl).
+- For OCI runners (`docker`, `podman`, `nerdctl`), `sandbox_runner.py` replaces the host Python executable with `python3`, rewrites `{workdir}`-local paths to relative POSIX paths, and force-removes the named container on timeout.
+- Candidate code execution in `run_python_script_isolated`, `run_candidate_benchmark_isolated`, `run_property_based_fuzzing_and_benchmark`, `run_generated_code_pytest` (uses `pytest` inside the image if installed, otherwise a fail-closed stdlib `unittest`/`test_*` runner), and chain harness scenarios all execute strictly inside the container when `ARXIV_TO_CODE_CONTAINER_RUNNER` is set.
+- Static analyzers (`ruff`, `mypy`) and external `pytest`/`hypothesis` dev/held-out suites (`--eval-heldout`, `run_dev_evaluation(run_pytest=True)`) still execute on the host because stock `python:3.12-slim` contains only the stdlib and does not mount host suite trees.
+
+### Opt-In Chunked LLM Spec Extraction
+- `--fetch-full-text` (or `ARXIV_TO_CODE_FETCH_FULL_TEXT=1`): downloads and caches full arXiv LaTeX/PDF source before spec extraction.
+- `--extract-spec-llm` (or `ARXIV_TO_CODE_EXTRACT_SPEC_LLM=1`): runs chunked structured-JSON `PaperSpecification` extraction against local Ollama (routed via `DynaRotModelRouter`, or overridden with `--spec-llm-model <tag>`). Strictly validates schema fields, section IDs, and verbatim quotes, enforces `provenance_label="proposed_mitigation"` for `attack_only` papers, and falls back deterministically to `MISS-SPEC-DETAILS` / `no_detector_implemented` when `ARXIV_TO_CODE_OFFLINE=1` or Ollama is unavailable.
+
+### External Held-Out Evaluation (`ARXIV_TO_CODE_HELDOUT_DIR`)
+Point `ARXIV_TO_CODE_HELDOUT_DIR` to a directory **outside** this git repository containing `chains.json` (and optional `test_*.py` / `metadata.json`). `run_heldout_evaluation()` and `--eval-heldout` return **aggregate-only** metrics and are never called by optimizer or repair loops.
+

@@ -168,10 +168,16 @@ def build_lean_process_env(
 def get_lean_versions(
     elan_home: Optional[Path] = None,
     timeout_sec: int = 15,
+    cwd: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
-    """Queries `elan --version`, `lean --version`, and `lake --version` using process-scoped PATH."""
+    """Queries `elan --version`, `lean --version`, and `lake --version` using process-scoped PATH.
+
+    Pass `cwd` pointing at a Lean project directory (containing `lean-toolchain`) when `elan`
+    is installed with `--default-toolchain none` so the directory override is honored.
+    """
     binaries = detect_lean_executables(elan_home=elan_home)
     env = build_lean_process_env(elan_home=elan_home)
+    resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd is not None else None
     versions: Dict[str, str] = {}
     exit_codes: Dict[str, int] = {}
 
@@ -184,6 +190,7 @@ def get_lean_versions(
         try:
             proc = subprocess.run(
                 [exe, "--version"],
+                cwd=resolved_cwd,
                 env=env,
                 capture_output=True,
                 text=True,

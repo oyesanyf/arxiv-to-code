@@ -20,6 +20,7 @@ import json
 import math
 import os
 import platform
+import re
 import secrets
 import shlex
 import subprocess
@@ -53,6 +54,176 @@ SCRUBBED_ENV_ALLOWLIST: Tuple[str, ...] = (
 )
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+CONTAINER_RUNNER_ENV_VAR: str = "ARXIV_TO_CODE_CONTAINER_RUNNER"
+DEFAULT_DOCKER_SANDBOX_IMAGE: str = "python:3.12-slim"
+_OCI_RUNNERS = frozenset({"docker", "podman", "nerdctl"})
+_SAFE_DOCKER_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
+_DOCKER_CLI_ENV_KEYS: Tuple[str, ...] = (
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+)
+
+
+def _validate_docker_token(name: str, value: str, *, allow_colon: bool = True) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.startswith("-") or not _SAFE_DOCKER_TOKEN_RE.match(clean):
+        raise ValueError(f"Invalid Docker sandbox option {name!r}: {value!r}")
+    if not allow_colon and ":" in clean:
+        raise ValueError(f"Invalid Docker sandbox option {name!r} (colon not allowed): {value!r}")
+    return clean
+
+
+def build_docker_container_runner(
+    image: str = DEFAULT_DOCKER_SANDBOX_IMAGE,
+    *,
+    memory: str = "256m",
+    pids_limit: int = 64,
+    cpus: Optional[str] = "1.0",
+    mount_target: str = "/work",
+    read_only_root: bool = True,
+    read_only_workdir: bool = False,
+    tmpfs_size: str = "64m",
+    user: Optional[str] = None,
+) -> str:
+    """Builds a hardened `docker run` template for `ARXIV_TO_CODE_CONTAINER_RUNNER`.
+
+    Enforces `--network=none`, `--read-only` rootfs (with bounded `noexec,nosuid` `/tmp`),
+    `--cap-drop=ALL`, `--security-opt=no-new-privileges`, memory/PID/CPU limits, and mounts
+    only the isolated `{workdir}` at `mount_target`.
+    """
+    img = _validate_docker_token("image", image)
+    mem = _validate_docker_token("memory", memory, allow_colon=False)
+    target = _validate_docker_token("mount_target", mount_target, allow_colon=False)
+    if not target.startswith("/") or ".." in target.split("/"):
+        raise ValueError(f"mount_target must be a normalized absolute POSIX path: {target!r}")
+    if isinstance(pids_limit, bool):
+        raise ValueError(f"pids_limit must be an integer, not bool: {pids_limit!r}")
+    pids = int(pids_limit)
+    if pids < 1:
+        raise ValueError(f"pids_limit must be >= 1: {pids_limit!r}")
+
+    parts: List[str] = [
+        "docker",
+        "run",
+        "--rm",
+        "--network=none",
+    ]
+    if read_only_root:
+        tsize = _validate_docker_token("tmpfs_size", tmpfs_size, allow_colon=False)
+        parts.extend(["--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={tsize}"])
+    parts.extend(
+        [
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--memory={mem}",
+            f"--pids-limit={pids}",
+        ]
+    )
+    if cpus is not None and str(cpus).strip():
+        parts.append(f"--cpus={_validate_docker_token('cpus', cpus, allow_colon=False)}")
+    if user is not None and str(user).strip():
+        parts.extend(["--user", _validate_docker_token("user", user)])
+    mode = "ro" if read_only_workdir else "rw"
+    parts.extend(
+        [
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "PYTHONIOENCODING=utf-8",
+            "-v",
+            f'"{{workdir}}:{target}:{mode}"',
+            "-w",
+            target,
+            img,
+        ]
+    )
+    return " ".join(parts)
+
+
+DEFAULT_DOCKER_CONTAINER_RUNNER: str = build_docker_container_runner()
+
+
+def check_docker_available(timeout_sec: float = 5.0, docker_bin: str = "docker") -> Tuple[bool, str]:
+    """Checks whether the Docker daemon is reachable without raising or hanging."""
+    try:
+        proc = subprocess.run(
+            [docker_bin, "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.5, float(timeout_sec)),
+            creationflags=_WIN_CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            return True, (proc.stdout or "").strip().splitlines()[0].strip()
+        detail = ((proc.stderr or "") or (proc.stdout or "")).strip()
+        return False, detail[:240] or f"exit_code={proc.returncode}"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _split_container_runner_tokens(raw: str) -> List[str]:
+    """Splits a container runner command string into argv tokens.
+
+    On Windows, preserves backslashes in paths while supporting paired single/double quotes
+    (including mid-token quotes such as `-e FOO="bar baz"`). Raises `ValueError` on unclosed quotes.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    if os.name != "nt":
+        return [tok for tok in shlex.split(text, posix=True) if tok]
+
+    tokens: List[str] = []
+    buf: List[str] = []
+    quote: Optional[str] = None
+    in_token = False
+    for ch in text:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            in_token = True
+        elif ch.isspace():
+            if in_token:
+                tok = "".join(buf)
+                if tok:
+                    tokens.append(tok)
+                buf.clear()
+                in_token = False
+        else:
+            buf.append(ch)
+            in_token = True
+    if quote is not None:
+        raise ValueError("No closing quotation in container_runner")
+    if in_token:
+        tok = "".join(buf)
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
+def resolve_container_runner(container_runner: Optional[str] = None) -> Optional[str]:
+    """Resolves the active container runner from explicit arg or `ARXIV_TO_CODE_CONTAINER_RUNNER`.
+
+    Pass `container_runner=""` to explicitly bypass the environment variable for a single call.
+    Returns `None` when empty or containing only whitespace/empty quotes.
+    Raises `ValueError` when the configured command string has unbalanced quotes.
+    """
+    raw = container_runner if container_runner is not None else os.environ.get(CONTAINER_RUNNER_ENV_VAR, "")
+    clean = str(raw).strip()
+    if not clean:
+        return None
+    if not _split_container_runner_tokens(clean):
+        return None
+    return clean
 
 
 def build_scrubbed_subprocess_env(extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
@@ -75,13 +246,11 @@ def is_unsandboxed_exec_allowed(
     container_runner: Optional[str] = None,
 ) -> bool:
     """Returns True when either a container runner is configured or opt-in is granted."""
-    effective_runner = (
-        container_runner
-        if container_runner is not None
-        else os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER", "")
-    )
-    if effective_runner and effective_runner.strip():
-        return True
+    try:
+        if resolve_container_runner(container_runner) is not None:
+            return True
+    except ValueError:
+        pass
     if allow_unsandboxed:
         return True
     env_flag = os.environ.get("ARXIV_TO_CODE_ALLOW_UNSANDBOXED_EXEC", "").strip().lower()
@@ -136,16 +305,123 @@ def _validate_rel_path(rel_path: str) -> Path:
     return p
 
 
+def _is_oci_runner_executable(token: str) -> bool:
+    base = Path(str(token).replace("\\", "/")).name.lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base in _OCI_RUNNERS
+
+
+_OCI_GLOBAL_VALUE_FLAGS = frozenset(
+    {
+        "-H",
+        "--host",
+        "-c",
+        "--context",
+        "--config",
+        "-l",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+        "--address",
+        "--namespace",
+        "-n",
+        "--connection",
+        "--url",
+        "--identity",
+    }
+)
+
+
+def _find_oci_run_subcommand(tokens: Sequence[str]) -> Optional[int]:
+    """Returns index of the OCI `run` subcommand skipping leading global CLI flags."""
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "run":
+            return idx
+        if tok.startswith("-"):
+            if tok in _OCI_GLOBAL_VALUE_FLAGS and "=" not in tok:
+                idx += 2
+                continue
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def _build_container_invocation(
+    cmd: Sequence[str],
+    workdir: Path,
+    container_runner: Optional[str],
+    *,
+    container_name: Optional[str] = None,
+    container_python: str = "python3",
+) -> Tuple[List[str], Optional[str], Optional[str], bool]:
+    """Expands `container_runner` placeholders and adapts host Python/paths for OCI containers.
+
+    Returns `(argv, oci_binary_or_None, injected_container_name_or_None, is_oci)`.
+    """
+    if not container_runner or not container_runner.strip():
+        return list(cmd), None, None, False
+    tokens = _split_container_runner_tokens(container_runner)
+    if not tokens:
+        raise ValueError("container_runner produced no executable tokens")
+
+    is_oci = _is_oci_runner_executable(tokens[0])
+    wd_resolved = workdir.resolve()
+    wd_posix = str(wd_resolved).replace("\\", "/")
+    wd_str = wd_posix if (os.name == "nt" and is_oci) else str(wd_resolved)
+    expanded = [tok.replace("{workdir_posix}", wd_posix).replace("{workdir}", wd_str) for tok in tokens]
+
+    active_name: Optional[str] = None
+    oci_bin: Optional[str] = None
+    if is_oci:
+        oci_bin = expanded[0]
+        run_idx = _find_oci_run_subcommand(expanded)
+        if (
+            container_name
+            and run_idx is not None
+            and "--name" not in expanded[run_idx + 1 :]
+            and not any(t.startswith("--name=") for t in expanded[run_idx + 1 :])
+        ):
+            expanded = [*expanded[: run_idx + 1], "--name", container_name, *expanded[run_idx + 1 :]]
+            active_name = container_name
+
+    inner_cmd = [str(c) for c in cmd]
+    if is_oci and inner_cmd:
+        if os.path.normcase(inner_cmd[0]) == os.path.normcase(sys.executable):
+            inner_cmd[0] = container_python
+        for idx in range(1, len(inner_cmd)):
+            arg = inner_cmd[idx]
+            try:
+                p = Path(arg)
+                if p.is_absolute():
+                    p_res = p.resolve(strict=False)
+                    if p_res.is_relative_to(wd_resolved):
+                        inner_cmd[idx] = p_res.relative_to(wd_resolved).as_posix()
+            except OSError:
+                continue
+
+    return [*expanded, *inner_cmd], oci_bin, active_name, is_oci
+
+
 def _wrap_command_with_container(
     cmd: Sequence[str],
     workdir: Path,
     container_runner: Optional[str],
+    *,
+    container_python: str = "python3",
 ) -> List[str]:
-    if not container_runner or not container_runner.strip():
-        return list(cmd)
-    tokens = [tok.strip('"').strip("'") for tok in shlex.split(container_runner.strip(), posix=(os.name != "nt"))]
-    expanded = [tok.replace("{workdir}", str(workdir)) for tok in tokens if tok]
-    return [*expanded, *cmd]
+    argv, _, _, _ = _build_container_invocation(
+        cmd,
+        workdir,
+        container_runner,
+        container_name=None,
+        container_python=container_python,
+    )
+    return argv
 
 
 def run_python_script_isolated(
@@ -156,12 +432,19 @@ def run_python_script_isolated(
     timeout_sec: float = 15.0,
     extra_env: Optional[Mapping[str, str]] = None,
     container_runner: Optional[str] = None,
+    container_python: str = "python3",
     parse_last_json_line: bool = True,
     result_file_rel: Optional[str] = None,
 ) -> SandboxRunResult:
-    """Writes `script_code` and auxiliary `files` to a fresh temp dir and executes with timeout."""
+    """Writes `script_code` and auxiliary `files` to a fresh temp dir and executes with timeout.
+
+    When `container_runner` is `None`, reads `ARXIV_TO_CODE_CONTAINER_RUNNER` from the
+    environment so callers gated by `ensure_exec_allowed()` never silently fall back to
+    unsandboxed host execution. Pass `container_runner=""` to explicitly bypass the env var.
+    """
     t0 = time.perf_counter()
     token = secrets.token_hex(6)
+    effective_runner = resolve_container_runner(container_runner)
     with tempfile.TemporaryDirectory(prefix=f"arxiv_sbx_{token}_") as tmpdir:
         tmp_root = Path(tmpdir)
         tmp_root_resolved = tmp_root.resolve()
@@ -177,9 +460,23 @@ def run_python_script_isolated(
         runner_file = tmp_root / f"_runner_{token}.py"
         runner_file.write_text(script_code, encoding="utf-8")
 
-        base_cmd = [sys.executable, str(runner_file), *[str(a) for a in args]]
-        cmd = _wrap_command_with_container(base_cmd, tmp_root, container_runner)
+        script_arg = runner_file.name if effective_runner is not None else str(runner_file)
+        base_cmd = [sys.executable, script_arg, *[str(a) for a in args]]
+        cmd, oci_bin, active_container_name, is_oci = _build_container_invocation(
+            base_cmd,
+            tmp_root,
+            effective_runner,
+            container_name=f"arxiv-sbx-{token}",
+            container_python=container_python,
+        )
         env = build_scrubbed_subprocess_env(extra_env)
+        if is_oci:
+            # Allow the host Docker/Podman CLI to reach a custom daemon/context; OCI runtimes
+            # do not forward host environment variables into the container without `-e`.
+            for key in _DOCKER_CLI_ENV_KEYS:
+                val = os.environ.get(key)
+                if val is not None:
+                    env[key] = val
 
         try:
             proc = subprocess.run(
@@ -194,6 +491,19 @@ def run_python_script_isolated(
                 creationflags=_WIN_CREATE_NO_WINDOW,
             )
         except subprocess.TimeoutExpired as exc:
+            if oci_bin and active_container_name:
+                try:
+                    run_idx = _find_oci_run_subcommand(cmd)
+                    oci_prefix = list(cmd[:run_idx]) if run_idx is not None else [oci_bin]
+                    subprocess.run(
+                        [*oci_prefix, "rm", "-f", active_container_name],
+                        env=env,
+                        capture_output=True,
+                        timeout=10.0,
+                        creationflags=_WIN_CREATE_NO_WINDOW,
+                    )
+                except Exception:
+                    pass
             wall_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
@@ -361,25 +671,35 @@ if not callable(bench_fn):
 result["has_benchmark"] = True
 result["detector_status"] = getattr(mod, "DETECTOR_STATUS", None)
 
-# External timing & memory measurement (NEVER trust candidate-returned avg_iteration_us/peak_memory_kib)
+# External timing & memory measurement (NEVER trust candidate-returned avg_iteration_us/peak_memory_kib).
+# Measure latency WITHOUT tracemalloc active (tracemalloc intercepts every allocation and inflates
+# Python 3.12 wall-clock latency by ~4-5x), then capture peak traced memory in a separate pass.
 bench_out = None
 for _ in range(trials):
     if tracemalloc.is_tracing():
         tracemalloc.stop()
-    tracemalloc.start()
     t0 = time.perf_counter()
     try:
         bench_out = bench_fn(iterations=iterations)
     except BaseException as exc:
-        if tracemalloc.is_tracing():
-            tracemalloc.stop()
         result["error"] = f"Benchmark Execution Error: {type(exc).__name__}: {exc}"
         _emit_and_exit(result, 0)
     elapsed_us = ((time.perf_counter() - t0) * 1_000_000.0) / float(iterations)
-    _, peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
     result["trial_times_us"].append(float(elapsed_us))
-    result["peak_kib_trials"].append(float(peak_bytes) / 1024.0)
+
+if tracemalloc.is_tracing():
+    tracemalloc.stop()
+tracemalloc.start()
+try:
+    bench_out = bench_fn(iterations=iterations)
+except BaseException as exc:
+    if tracemalloc.is_tracing():
+        tracemalloc.stop()
+    result["error"] = f"Benchmark Execution Error: {type(exc).__name__}: {exc}"
+    _emit_and_exit(result, 0)
+_, peak_bytes = tracemalloc.get_traced_memory()
+tracemalloc.stop()
+result["peak_kib_trials"].append(float(peak_bytes) / 1024.0)
 
 result["rss_kib"] = _read_rss_kib()
 
@@ -572,10 +892,11 @@ def run_candidate_benchmark_isolated(
     subprocess with unique module naming. Measures latency (median and p95)
     and peak traced memory externally, ignoring spoofed candidate metrics.
     """
+    effective_runner = resolve_container_runner(container_runner)
     ensure_exec_allowed(
         untrusted_llm=untrusted_llm,
         allow_unsandboxed=allow_unsandboxed,
-        container_runner=container_runner,
+        container_runner=effective_runner if effective_runner is not None else "",
         operation=f"benchmarking {candidate_id}",
     )
     safe_suffix = secrets.token_hex(6)
@@ -588,7 +909,7 @@ def run_candidate_benchmark_isolated(
         args=(cand_rel, mod_name, str(max(1, int(benchmark_iterations))), str(max(1, int(trials))), result_rel),
         files={cand_rel: source_code},
         timeout_sec=timeout_sec,
-        container_runner=container_runner,
+        container_runner=effective_runner if effective_runner is not None else "",
         parse_last_json_line=False,
         result_file_rel=result_rel,
     )
@@ -640,11 +961,17 @@ def run_candidate_benchmark_isolated(
 
 
 __all__ = [
+    "CONTAINER_RUNNER_ENV_VAR",
+    "DEFAULT_DOCKER_CONTAINER_RUNNER",
+    "DEFAULT_DOCKER_SANDBOX_IMAGE",
     "SCRUBBED_ENV_ALLOWLIST",
     "SandboxRunResult",
+    "build_docker_container_runner",
     "build_scrubbed_subprocess_env",
+    "check_docker_available",
     "ensure_exec_allowed",
     "is_unsandboxed_exec_allowed",
+    "resolve_container_runner",
     "run_candidate_benchmark_isolated",
     "run_python_script_isolated",
 ]

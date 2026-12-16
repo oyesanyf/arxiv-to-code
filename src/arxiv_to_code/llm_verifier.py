@@ -57,6 +57,8 @@ from .models import DynaRotRoutingDecision
 from .sandbox_runner import (
     _WIN_CREATE_NO_WINDOW,
     build_scrubbed_subprocess_env as _build_scrubbed_subprocess_env,
+    resolve_container_runner,
+    run_python_script_isolated,
 )
 
 ALLOWED_GENERATED_IMPORTS: FrozenSet[str] = frozenset(
@@ -520,16 +522,147 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
     }
 
 
+_CONTAINER_PYTEST_OR_STDLIB_HARNESS = r'''
+import importlib.util
+import inspect
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import traceback
+import unittest
+from pathlib import Path
+
+test_file = Path(sys.argv[1]).resolve()
+result_file = Path(sys.argv[2])
+
+def _finish(executed, passed, exit_code, summary):
+    result_file.write_text(
+        json.dumps({
+            "pytest_executed": bool(executed),
+            "pytest_passed": bool(passed),
+            "exit_code": int(exit_code),
+            "summary": str(summary)[:240],
+        }),
+        encoding="utf-8",
+    )
+    sys.exit(0)
+
+if importlib.util.find_spec("pytest") is not None:
+    env = dict(os.environ)
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--no-header",
+            "-p",
+            "no:cacheprovider",
+            "--basetemp",
+            "basetemp",
+            str(test_file),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    summary = lines[-1] if lines else f"exit_code={proc.returncode}"
+    _finish(True, proc.returncode == 0, proc.returncode, summary)
+
+# Stdlib-only container fallback (e.g. python:3.12-slim): never escape back to host.
+try:
+    spec = importlib.util.spec_from_file_location("_arxiv_cand_tests", str(test_file))
+    if spec is None or spec.loader is None:
+        _finish(False, False, -2, "Failed to load candidate test module inside container.")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_arxiv_cand_tests"] = mod
+    spec.loader.exec_module(mod)
+except ModuleNotFoundError as exc:
+    _finish(False, False, -1, f"Fail-closed: container image lacks required module {exc.name!r} (pytest not installed).")
+except BaseException as exc:
+    _finish(True, False, 2, f"Import/collection error in container: {type(exc).__name__}: {str(exc)[:160]}")
+
+total_run = 0
+failed_msgs = []
+
+suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+if suite.countTestCases() > 0:
+    stream = io.StringIO()
+    res = unittest.TextTestRunner(stream=stream, verbosity=1).run(suite)
+    total_run += int(res.testsRun)
+    for tc, tb in list(res.failures) + list(res.errors):
+        tail = [ln.strip() for ln in tb.strip().splitlines() if ln.strip()]
+        failed_msgs.append(f"{tc.id()}: {tail[-1] if tail else 'failed'}")
+
+def _needs_required_args(fn):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+            if p.default is inspect.Parameter.empty:
+                return True
+    return False
+
+for name, obj in list(vars(mod).items()):
+    if getattr(obj, "__module__", None) != mod.__name__:
+        continue
+    if name.startswith("test_") and callable(obj) and not isinstance(obj, type):
+        total_run += 1
+        if _needs_required_args(obj):
+            failed_msgs.append(f"{name}: requires fixture parameters (pytest not installed in container)")
+            continue
+        try:
+            obj()
+        except BaseException as exc:
+            tb_lines = [ln.strip() for ln in traceback.format_exception_only(type(exc), exc) if ln.strip()]
+            failed_msgs.append(f"{name}: {tb_lines[-1] if tb_lines else type(exc).__name__}")
+    elif name.startswith("Test") and isinstance(obj, type) and not issubclass(obj, unittest.TestCase):
+        for mname, mobj in list(vars(obj).items()):
+            if mname.startswith("test_") and callable(mobj):
+                total_run += 1
+                try:
+                    inst = obj()
+                    bound = getattr(inst, mname)
+                    if _needs_required_args(bound):
+                        failed_msgs.append(f"{name}.{mname}: requires fixture parameters (pytest not installed in container)")
+                        continue
+                    bound()
+                except BaseException as exc:
+                    tb_lines = [ln.strip() for ln in traceback.format_exception_only(type(exc), exc) if ln.strip()]
+                    failed_msgs.append(f"{name}.{mname}: {tb_lines[-1] if tb_lines else type(exc).__name__}")
+
+if total_run == 0:
+    _finish(False, False, 5, "No executable tests discovered inside container.")
+if failed_msgs:
+    _finish(True, False, 1, f"{len(failed_msgs)} failed, {total_run - len(failed_msgs)} passed (container stdlib): {failed_msgs[0]}")
+_finish(True, True, 0, f"{total_run} passed in container stdlib runner (pytest not installed)")
+'''
+
+
 def run_generated_code_pytest(
     source_code: str,
     arxiv_id: str = "custom",
     timeout_sec: int = 20,
     require_tests: bool = False,
+    container_runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes real `python -m pytest` in an isolated temporary directory directly against
     the generated Python module (with scrubbed env, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`,
-    and isolated `--basetemp`).
+    and isolated `--basetemp`). When `ARXIV_TO_CODE_CONTAINER_RUNNER` (or `container_runner`)
+    is configured, runs strictly inside that container (using `pytest` if installed in the
+    image, or a fail-closed stdlib `unittest`/`test_*` runner when absent — never falling
+    back to host execution of untrusted candidate code).
     """
     has_discoverable_tests = bool(
         re.search(r"^\s*def\s+test_", source_code, flags=re.MULTILINE)
@@ -551,6 +684,42 @@ def run_generated_code_pytest(
             "summary": "No pytest test_* functions or Test* classes declared in custom snippet.",
         }
 
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", arxiv_id or "custom")
+    effective_runner = resolve_container_runner(container_runner)
+    if effective_runner is not None:
+        test_rel = f"test_generated_{slug}.py"
+        result_rel = f"_pytest_result_{secrets.token_hex(8)}.json"
+        sbx = run_python_script_isolated(
+            _CONTAINER_PYTEST_OR_STDLIB_HARNESS,
+            args=(test_rel, result_rel),
+            files={test_rel: source_code},
+            timeout_sec=float(timeout_sec),
+            container_runner=effective_runner,
+            parse_last_json_line=False,
+            result_file_rel=result_rel,
+        )
+        if sbx.timed_out:
+            return {
+                "pytest_executed": True,
+                "pytest_passed": False,
+                "exit_code": -2,
+                "summary": f"pytest execution error: TimeoutExpired after {timeout_sec}s",
+            }
+        if isinstance(sbx.payload, dict) and "pytest_passed" in sbx.payload:
+            return {
+                "pytest_executed": bool(sbx.payload.get("pytest_executed", True)),
+                "pytest_passed": bool(sbx.payload.get("pytest_passed", False)),
+                "exit_code": int(sbx.payload.get("exit_code", 1)),
+                "summary": str(sbx.payload.get("summary", ""))[:240],
+            }
+        detail = (sbx.error or sbx.stderr or "No output").strip()
+        return {
+            "pytest_executed": True,
+            "pytest_passed": False,
+            "exit_code": int(sbx.exit_code if sbx.exit_code != 0 else -2),
+            "summary": f"pytest execution error: {detail[:180]}",
+        }
+
     if importlib.util.find_spec("pytest") is None:
         return {
             "pytest_executed": False,
@@ -563,7 +732,6 @@ def run_generated_code_pytest(
             ),
         }
 
-    slug = re.sub(r"[^A-Za-z0-9_]+", "_", arxiv_id or "custom")
     creationflags = _WIN_CREATE_NO_WINDOW
     env = _build_scrubbed_subprocess_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
 
@@ -1051,11 +1219,13 @@ def run_property_based_fuzzing_and_benchmark(
     benchmark_iterations: int = 40,
     timeout_sec: int = 20,
     require_properties: bool = False,
+    container_runner: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes randomized property-based fuzzing (310+ properties) and embedded
-    benchmark verification inside an isolated child Python process with a
-    secret-scrubbed environment (never using in-process `exec()`).
+    benchmark verification inside an isolated child Python process (or configured
+    `ARXIV_TO_CODE_CONTAINER_RUNNER` container) with a secret-scrubbed environment
+    (never using in-process `exec()`).
     """
     try:
         compile(source_code, "<fuzz_target>", "exec")
@@ -1075,64 +1245,54 @@ def run_property_based_fuzzing_and_benchmark(
         }
 
     must_have_props = require_properties or ("ARXIV_RULE_ID" in source_code) or ("DelegationScope" in source_code)
-    creationflags = _WIN_CREATE_NO_WINDOW
-    with tempfile.TemporaryDirectory(prefix="arxiv_fuzz_") as tmpdir:
-        tmp_root = Path(tmpdir)
-        cand_file = tmp_root / "candidate_module.py"
-        runner_file = tmp_root / "fuzz_runner.py"
-        result_file = tmp_root / f"_fuzz_result_{secrets.token_hex(8)}.json"
-        cand_file.write_text(source_code, encoding="utf-8")
-        runner_file.write_text(_SUBPROCESS_FUZZ_AND_BENCH_HARNESS, encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(runner_file),
-                    str(cand_file),
-                    str(seed),
-                    str(num_trials),
-                    str(benchmark_iterations),
-                    "1" if must_have_props else "0",
-                    str(result_file),
-                ],
-                cwd=str(tmp_root),
-                env=_build_scrubbed_subprocess_env(),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                creationflags=creationflags,
-            )
-            if proc.returncode == 0 and result_file.is_file():
-                return json.loads(result_file.read_text(encoding="utf-8"))
-            return {
-                "fuzz_executed": False,
-                "fuzz_passed": False,
-                "trials_run": 0,
-                "properties_checked": 0,
-                "failures": [{"property": "subprocess_empty", "detail": (proc.stderr or "No output")[:200]}],
-                "runtime_tests_passed": 0,
-                "runtime_tests_total": 7,
-                "runtime_fitness_score": 0.0,
-                "execution_time_us": 0.0,
-                "peak_memory_kib": 0.0,
-                "runtime_error": (proc.stderr or "Subprocess returned empty output")[:200],
-            }
-        except Exception as exc:
-            return {
-                "fuzz_executed": False,
-                "fuzz_passed": False,
-                "trials_run": 0,
-                "properties_checked": 0,
-                "failures": [{"property": "subprocess_error", "detail": f"{type(exc).__name__}: {str(exc)[:180]}"}],
-                "runtime_tests_passed": 0,
-                "runtime_tests_total": 7,
-                "runtime_fitness_score": 0.0,
-                "execution_time_us": 0.0,
-                "peak_memory_kib": 0.0,
-                "runtime_error": f"{type(exc).__name__}: {str(exc)[:180]}",
-            }
+    result_rel = f"_fuzz_result_{secrets.token_hex(8)}.json"
+    sbx = run_python_script_isolated(
+        _SUBPROCESS_FUZZ_AND_BENCH_HARNESS,
+        args=(
+            "candidate_module.py",
+            str(seed),
+            str(num_trials),
+            str(benchmark_iterations),
+            "1" if must_have_props else "0",
+            result_rel,
+        ),
+        files={"candidate_module.py": source_code},
+        timeout_sec=float(timeout_sec),
+        container_runner=container_runner,
+        parse_last_json_line=False,
+        result_file_rel=result_rel,
+    )
+    if sbx.timed_out:
+        detail = f"TimeoutExpired: after {timeout_sec}s"
+        return {
+            "fuzz_executed": False,
+            "fuzz_passed": False,
+            "trials_run": 0,
+            "properties_checked": 0,
+            "failures": [{"property": "subprocess_error", "detail": detail}],
+            "runtime_tests_passed": 0,
+            "runtime_tests_total": 7,
+            "runtime_fitness_score": 0.0,
+            "execution_time_us": 0.0,
+            "peak_memory_kib": 0.0,
+            "runtime_error": detail,
+        }
+    if sbx.exit_code == 0 and isinstance(sbx.payload, dict):
+        return sbx.payload
+    detail = (sbx.stderr or sbx.error or "No output").strip()
+    return {
+        "fuzz_executed": False,
+        "fuzz_passed": False,
+        "trials_run": 0,
+        "properties_checked": 0,
+        "failures": [{"property": "subprocess_empty", "detail": detail[:200]}],
+        "runtime_tests_passed": 0,
+        "runtime_tests_total": 7,
+        "runtime_fitness_score": 0.0,
+        "execution_time_us": 0.0,
+        "peak_memory_kib": 0.0,
+        "runtime_error": detail[:200] if detail else "Subprocess returned empty output",
+    }
 
 
 def run_property_based_fuzzing(

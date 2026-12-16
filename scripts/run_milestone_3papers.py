@@ -231,6 +231,21 @@ def run_milestone(output_dir: Path, report_path: Path, run_lean: bool = True) ->
             }
         )
 
+    heldout_label = ""
+    if not using_smoke:
+        meta_file = effective_heldout / "metadata.json"
+        if meta_file.is_file():
+            try:
+                meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(meta_obj, dict) and isinstance(meta_obj.get("label"), str):
+                    heldout_label = " ".join(meta_obj["label"].split())[:160]
+            except (OSError, ValueError):
+                heldout_label = ""
+    ext_note = (
+        f"Evaluated against external `ARXIV_TO_CODE_HELDOUT_DIR` — {heldout_label} (aggregate-only metrics)."
+        if heldout_label
+        else "Evaluated against external `ARXIV_TO_CODE_HELDOUT_DIR` (aggregate-only metrics)."
+    )
     lines: List[str] = [
         "# Milestone 1: Three-Paper End-to-End Scorecard Report",
         "",
@@ -240,7 +255,7 @@ def run_milestone(output_dir: Path, report_path: Path, run_lean: bool = True) ->
         + (
             "`ARXIV_TO_CODE_HELDOUT_DIR` was not set to an external directory; held-out column below reflects only the 2-case in-repo schema smoke fixture (`eval_suites/heldout_schema_smoke/`), NOT a real held-out evaluation."
             if using_smoke
-            else "Evaluated against external `ARXIV_TO_CODE_HELDOUT_DIR` (aggregate-only metrics)."
+            else ext_note
         ),
         "",
         "## 1. Traceability, Provenance & Lean 4 Verification",
