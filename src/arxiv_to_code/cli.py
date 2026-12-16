@@ -507,6 +507,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Synthesize runnable production Python module with # EVOLVE-BLOCK markers (enabled automatically on search/id/extract)",
     )
     g_codegen.add_argument(
+        "--synth-llm",
+        action="store_true",
+        help="Opt-in verified spec-driven LLM algorithm synthesis via local Ollama for arbitrary implementable papers (also via ARXIV_TO_CODE_SYNTH_LLM=1)",
+    )
+    g_codegen.add_argument(
+        "--synth-llm-model",
+        type=str,
+        default=None,
+        help="Optional explicit Ollama model tag for --synth-llm (defaults to DynaRotModelRouter selection)",
+    )
+    g_codegen.add_argument(
         "--output-dir",
         type=str,
         default="generated",
@@ -1327,14 +1338,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             paper_paths = prepare_paper_workspace(output_root, item)
 
+            use_synth_llm = bool(
+                args.synth_llm
+                or os.environ.get("ARXIV_TO_CODE_SYNTH_LLM", "").strip().lower() in ("1", "true", "yes", "on")
+            )
+
             # Enforce explicit opt-in for untrusted LLM code execution flags unless containerized
-            if args.evolve_llm or args.rl_llm or args.auto_repair:
+            if args.evolve_llm or args.rl_llm or args.auto_repair or use_synth_llm:
                 try:
                     ensure_exec_allowed(
                         untrusted_llm=True,
                         allow_unsandboxed=bool(args.allow_unsandboxed_exec),
                         container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
-                        operation="--evolve-llm / --rl-llm / --auto-repair",
+                        operation="--evolve-llm / --rl-llm / --auto-repair / --synth-llm",
                     )
                 except PermissionError as exc:
                     print(f"[!] {exc}", file=sys.stderr, flush=True)
@@ -1365,6 +1381,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     item["extractions"],
                     output_dir=None,
                     spec=paper_spec,
+                    use_llm_synth=use_synth_llm,
+                    llm_synth_model=args.synth_llm_model,
+                    allow_unsandboxed=bool(args.allow_unsandboxed_exec),
+                    container_runner=os.environ.get("ARXIV_TO_CODE_CONTAINER_RUNNER"),
                 )
             trace_md = render_traceability_markdown(
                 paper_spec,
@@ -1916,6 +1936,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"    Formal-Papers Rep  : {saved_artifacts['formal_papers_report']}", flush=True)
             if saved_artifacts.get("lean_spec_dir"):
                 print(f"    Lean 4 Spec Dir    : {saved_artifacts['lean_spec_dir']}", flush=True)
+            if saved_artifacts.get("llm_spec_test"):
+                print(f"    LLM Spec Tests     : {saved_artifacts['llm_spec_test']}", flush=True)
             print(f"    Workspace Index    : {saved_artifacts['index_md']}", flush=True)
             print(f"    Workspace Manifest : {saved_artifacts['manifest_json']}", flush=True)
 

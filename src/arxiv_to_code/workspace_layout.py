@@ -117,6 +117,13 @@ def write_organized_paper_artifacts(
     scorer_path = eval_dir / f"evaluate_arxiv_{id_slug}.py"
     scorer_path.write_text(code_bundle["deterministic_scoring_script"], encoding="utf-8")
 
+    llm_spec_test_path_str = ""
+    llm_spec_test_code = code_bundle.get("llm_spec_test_code")
+    if isinstance(llm_spec_test_code, str) and llm_spec_test_code.strip():
+        llm_test_dest = eval_dir / f"test_llm_spec_{id_slug}.py"
+        llm_test_dest.write_text(llm_spec_test_code, encoding="utf-8")
+        llm_spec_test_path_str = str(llm_test_dest)
+
     # 1b. Save spec.json & traceability.md when provided
     spec_path_str = ""
     if paper_spec is not None:
@@ -236,6 +243,7 @@ def write_organized_paper_artifacts(
         "provenance_label": (paper_spec or {}).get("provenance_label") or code_bundle.get("provenance_label", "proposed_mitigation"),
         "implementability": (paper_spec or {}).get("implementability") or code_bundle.get("implementability", "unsupported"),
         "detector_status": code_bundle.get("detector_status", "no_detector_implemented"),
+        "llm_synthesis": code_bundle.get("llm_synthesis", {}),
         "author_repo": (paper_spec or {}).get("author_repo", {"url": paper.get("code_repo_url") or code_bundle.get("code_repo_url", ""), "status": code_bundle.get("author_repo_status", "unavailable")}),
         "scorecards": {"dev": dev_scorecard, "heldout": heldout_scorecard},
         "rank_score": paper.get("rank_score", 0.0),
@@ -287,6 +295,7 @@ def write_organized_paper_artifacts(
             "spec_json": spec_path_str,
             "traceability_md": trace_path_str,
             "scorecards_json": scorecards_path_str,
+            "llm_spec_test": llm_spec_test_path_str,
         },
         "formal_papers_summary": (
             {
@@ -501,6 +510,8 @@ def write_organized_paper_artifacts(
         "author_repo": (paper_spec or {}).get("author_repo", {}),
         "spec_json": f"{rel_folder}/spec.json" if spec_path_str else "",
         "traceability_md": f"{rel_folder}/traceability.md" if trace_path_str else "",
+        "llm_spec_test": f"{rel_folder}/eval/test_llm_spec_{id_slug}.py" if llm_spec_test_path_str else "",
+        "llm_synth_verified": bool((code_bundle.get("llm_synthesis") or {}).get("verified", False)),
         "formal_papers_report": (
             f"{rel_folder}/formal_papers_report.json" if formal_papers_report_path_str else ""
         ),
@@ -577,6 +588,7 @@ def write_organized_paper_artifacts(
         "spec_json": spec_path_str,
         "traceability_md": trace_path_str,
         "scorecards_json": scorecards_path_str,
+        "llm_spec_test": llm_spec_test_path_str,
         "manifest_json": str(manifest_path),
         "index_md": str(index_path),
     }

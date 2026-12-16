@@ -55,7 +55,7 @@ def test_default_deny_and_scope_matrix(
 
 @pytest.mark.parametrize(
     "tamper_field",
-    ["seal", "payload", "resource", "domain", "actor", "session", "action", "nonce"],
+    ["seal", "payload", "resource", "domain", "actor", "session", "action", "nonce", "destination_url"],
 )
 def test_hmac_envelope_binds_all_fields(engine_cls: Any, tamper_field: str) -> None:
     eng = engine_cls(
@@ -68,8 +68,9 @@ def test_hmac_envelope_binds_all_fields(engine_cls: Any, tamper_field: str) -> N
     seal = eng.issue_envelope_seal(
         "actor-1", "sess-1", "read_public",
         resource="r1", domain="d1", payload_corpus="hello", approval_nonce="n-1",
+        destination_url="https://a.example/x",
     )
-    kw = dict(
+    kw: dict[str, Any] = dict(
         actor_id="actor-1",
         session_id="sess-1",
         action="read_public",
@@ -78,6 +79,7 @@ def test_hmac_envelope_binds_all_fields(engine_cls: Any, tamper_field: str) -> N
         resource="r1",
         domain="d1",
         approval_nonce="n-1",
+        destination_url="https://a.example/x",
     )
     if tamper_field == "seal":
         kw["envelope_seal"] = "00" * 32
@@ -95,6 +97,8 @@ def test_hmac_envelope_binds_all_fields(engine_cls: Any, tamper_field: str) -> N
         kw["action"] = "write_file"
     elif tamper_field == "nonce":
         kw["approval_nonce"] = "n-2"
+    elif tamper_field == "destination_url":
+        kw["destination_url"] = "https://b.example/y"
     v = eng.evaluate_action(**kw)
     assert v.allowed is False
     assert v.session_lineage_verified is False

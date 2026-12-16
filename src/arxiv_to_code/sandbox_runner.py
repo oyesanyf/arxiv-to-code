@@ -57,7 +57,8 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 CONTAINER_RUNNER_ENV_VAR: str = "ARXIV_TO_CODE_CONTAINER_RUNNER"
 DEFAULT_DOCKER_SANDBOX_IMAGE: str = "python:3.12-slim"
 _OCI_RUNNERS = frozenset({"docker", "podman", "nerdctl"})
-_SAFE_DOCKER_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
+_SAFE_DOCKER_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._:/@+-]+\Z")
+_SAFE_ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 _DOCKER_CLI_ENV_KEYS: Tuple[str, ...] = (
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
@@ -68,7 +69,10 @@ _DOCKER_CLI_ENV_KEYS: Tuple[str, ...] = (
 
 
 def _validate_docker_token(name: str, value: str, *, allow_colon: bool = True) -> str:
-    clean = str(value or "").strip()
+    raw = str(value or "")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in raw):
+        raise ValueError(f"Invalid control character in Docker sandbox option {name!r}: {value!r}")
+    clean = raw.strip()
     if not clean or clean.startswith("-") or not _SAFE_DOCKER_TOKEN_RE.match(clean):
         raise ValueError(f"Invalid Docker sandbox option {name!r}: {value!r}")
     if not allow_colon and ":" in clean:
@@ -351,6 +355,90 @@ def _find_oci_run_subcommand(tokens: Sequence[str]) -> Optional[int]:
     return None
 
 
+def extract_oci_workdir(runner: str, default: str = "/work") -> str:
+    """Extracts the configured `-w` / `--workdir` absolute POSIX path from an OCI runner string."""
+    tokens = _split_container_runner_tokens(runner)
+    for idx, tok in enumerate(tokens):
+        if tok in ("-w", "--workdir") and idx + 1 < len(tokens):
+            val = tokens[idx + 1].strip().rstrip("/")
+            if val.startswith("/"):
+                return val or default
+        elif tok.startswith("--workdir="):
+            val = tok.split("=", 1)[1].strip().rstrip("/")
+            if val.startswith("/"):
+                return val or default
+    return default
+
+
+def _validate_container_env(container_env: Optional[Mapping[str, str]]) -> List[str]:
+    """Validates container environment entries and returns OCI `-e KEY=VAL` argv tokens."""
+    if not container_env:
+        return []
+    flags: List[str] = []
+    for raw_k, raw_v in container_env.items():
+        key = str(raw_k)
+        if not _SAFE_ENV_NAME_RE.match(key):
+            raise ValueError(f"Invalid container_env variable name: {raw_k!r}")
+        val = str(raw_v)
+        if any(ch in val for ch in ("\x00", "\n", "\r")):
+            raise ValueError(f"Invalid control character in container_env value for {key!r}")
+        flags.extend(["-e", f"{key}={val}"])
+    return flags
+
+
+def _validate_extra_ro_mounts(extra_ro_mounts: Optional[Mapping[str, str]]) -> List[str]:
+    """Validates `host_dir -> container_dir` read-only mounts and returns OCI `-v` argv tokens.
+
+    Rejects `:`, `..`, leading `-`, and control characters (permitting a single leading
+    Windows drive prefix `X:/` or `X:\\` on host paths when running on Windows).
+    """
+    if not extra_ro_mounts:
+        return []
+    flags: List[str] = []
+    seen_targets: set[str] = set()
+    for raw_host, raw_container in extra_ro_mounts.items():
+        h_orig = str(raw_host or "")
+        c_orig = str(raw_container or "")
+        if any(ord(ch) < 32 or ch == "\x7f" for ch in h_orig) or any(ord(ch) < 32 or ch == "\x7f" for ch in c_orig):
+            raise ValueError("Invalid control character in extra_ro_mounts entry")
+        h_raw = h_orig.strip()
+        c_raw = c_orig.strip()
+        if not h_raw or not c_raw:
+            raise ValueError(f"Invalid empty extra_ro_mounts entry: {raw_host!r} -> {raw_container!r}")
+        if h_raw.startswith("-") or c_raw.startswith("-"):
+            raise ValueError(f"Mount path must not start with '-': {raw_host!r} -> {raw_container!r}")
+        if os.name == "nt" and h_raw.startswith(("\\\\", "//")):
+            raise ValueError(f"Host mount path must not be a UNC/device path: {raw_host!r}")
+        h_parts = re.split(r"[/\\]", h_raw)
+        if ".." in h_parts or ".." in Path(h_raw).parts:
+            raise ValueError(f"Host mount path must not contain '..': {raw_host!r}")
+        h_check = h_raw
+        if os.name == "nt" and len(h_check) >= 3 and h_check[0].isalpha() and h_check[1] == ":" and h_check[2] in ("\\", "/"):
+            h_check = h_check[2:]
+        if ":" in h_check:
+            raise ValueError(f"Host mount path must not contain ':': {raw_host!r}")
+        h_resolved = str(Path(h_raw).resolve(strict=False))
+        h_res_check = h_resolved[2:] if (os.name == "nt" and len(h_resolved) >= 3 and h_resolved[1] == ":") else h_resolved
+        if ":" in h_res_check:
+            raise ValueError(f"Resolved host mount path must not contain ':': {h_resolved!r}")
+        h_str = h_resolved.replace("\\", "/") if os.name == "nt" else h_resolved
+
+        if ":" in c_raw or "\\" in c_raw:
+            raise ValueError(f"Container mount target must not contain ':' or '\\\\': {raw_container!r}")
+        c_clean = _validate_docker_token("extra_ro_mount_target", c_raw, allow_colon=False)
+        c_parts = c_clean.split("/")
+        if not c_clean.startswith("/") or ".." in c_parts:
+            raise ValueError(f"Container mount target must be a normalized absolute POSIX path: {raw_container!r}")
+        c_norm = "/" + "/".join(p for p in c_parts if p and p != ".")
+        if c_norm == "/":
+            raise ValueError("Container mount target must not be '/'")
+        if c_norm in seen_targets:
+            raise ValueError(f"Duplicate container mount target: {c_norm!r}")
+        seen_targets.add(c_norm)
+        flags.extend(["-v", f"{h_str}:{c_norm}:ro"])
+    return flags
+
+
 def _build_container_invocation(
     cmd: Sequence[str],
     workdir: Path,
@@ -358,11 +446,15 @@ def _build_container_invocation(
     *,
     container_name: Optional[str] = None,
     container_python: str = "python3",
+    container_env: Optional[Mapping[str, str]] = None,
+    extra_ro_mounts: Optional[Mapping[str, str]] = None,
 ) -> Tuple[List[str], Optional[str], Optional[str], bool]:
     """Expands `container_runner` placeholders and adapts host Python/paths for OCI containers.
 
     Returns `(argv, oci_binary_or_None, injected_container_name_or_None, is_oci)`.
     """
+    env_flags = _validate_container_env(container_env)
+    mount_flags = _validate_extra_ro_mounts(extra_ro_mounts)
     if not container_runner or not container_runner.strip():
         return list(cmd), None, None, False
     tokens = _split_container_runner_tokens(container_runner)
@@ -380,14 +472,24 @@ def _build_container_invocation(
     if is_oci:
         oci_bin = expanded[0]
         run_idx = _find_oci_run_subcommand(expanded)
+        injected: List[str] = []
         if (
             container_name
             and run_idx is not None
             and "--name" not in expanded[run_idx + 1 :]
             and not any(t.startswith("--name=") for t in expanded[run_idx + 1 :])
         ):
-            expanded = [*expanded[: run_idx + 1], "--name", container_name, *expanded[run_idx + 1 :]]
+            injected.extend(["--name", container_name])
             active_name = container_name
+        if env_flags or mount_flags:
+            if run_idx is None:
+                raise ValueError("Cannot inject container_env/extra_ro_mounts without an OCI 'run' subcommand")
+            injected.extend(mount_flags)
+            injected.extend(env_flags)
+        if injected and run_idx is not None:
+            expanded = [*expanded[: run_idx + 1], *injected, *expanded[run_idx + 1 :]]
+    elif mount_flags or env_flags:
+        raise ValueError("container_env and extra_ro_mounts are only supported for OCI container runners (docker/podman/nerdctl)")
 
     inner_cmd = [str(c) for c in cmd]
     if is_oci and inner_cmd:
@@ -413,6 +515,8 @@ def _wrap_command_with_container(
     container_runner: Optional[str],
     *,
     container_python: str = "python3",
+    container_env: Optional[Mapping[str, str]] = None,
+    extra_ro_mounts: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     argv, _, _, _ = _build_container_invocation(
         cmd,
@@ -420,6 +524,8 @@ def _wrap_command_with_container(
         container_runner,
         container_name=None,
         container_python=container_python,
+        container_env=container_env,
+        extra_ro_mounts=extra_ro_mounts,
     )
     return argv
 
@@ -433,6 +539,8 @@ def run_python_script_isolated(
     extra_env: Optional[Mapping[str, str]] = None,
     container_runner: Optional[str] = None,
     container_python: str = "python3",
+    container_env: Optional[Mapping[str, str]] = None,
+    extra_ro_mounts: Optional[Mapping[str, str]] = None,
     parse_last_json_line: bool = True,
     result_file_rel: Optional[str] = None,
 ) -> SandboxRunResult:
@@ -468,6 +576,8 @@ def run_python_script_isolated(
             effective_runner,
             container_name=f"arxiv-sbx-{token}",
             container_python=container_python,
+            container_env=container_env,
+            extra_ro_mounts=extra_ro_mounts,
         )
         env = build_scrubbed_subprocess_env(extra_env)
         if is_oci:
@@ -630,7 +740,7 @@ def _read_rss_kib():
     except Exception:
         return None
 
-def _issue_seal(eng, actor, session, action, payload="", resource="default_resource", domain="default", scope=None, chain=None, nonce=None):
+def _issue_seal(eng, actor, session, action, payload="", resource="default_resource", domain="default", scope=None, chain=None, nonce=None, destination_url=None):
     sig = inspect.signature(eng.issue_envelope_seal)
     kwargs = {}
     if "resource" in sig.parameters:
@@ -645,6 +755,8 @@ def _issue_seal(eng, actor, session, action, payload="", resource="default_resou
         kwargs["delegation_chain"] = chain
     if "approval_nonce" in sig.parameters:
         kwargs["approval_nonce"] = nonce
+    if "destination_url" in sig.parameters:
+        kwargs["destination_url"] = destination_url
     return eng.issue_envelope_seal(actor, session, action, **kwargs)
 
 def _make_engine(engine_cls, **kwargs):
@@ -970,6 +1082,7 @@ __all__ = [
     "build_scrubbed_subprocess_env",
     "check_docker_available",
     "ensure_exec_allowed",
+    "extract_oci_workdir",
     "is_unsandboxed_exec_allowed",
     "resolve_container_runner",
     "run_candidate_benchmark_isolated",

@@ -483,7 +483,7 @@ def test_review_regressions_evolve_block_taint_sandbox_and_ast(tmp_path: Path, m
     assert e2503.record_untrusted_observation("s1", "web", "d1") is True
     url_ok = "https://api.internal.example/v1"
     ta = e2503.issue_taint_approval("s1", "http_post", "body", "n1", destination_url=url_ok)
-    seal_ok = e2503.issue_envelope_seal("a", "s1", "http_post", payload_corpus="body", approval_nonce="n1")
+    seal_ok = e2503.issue_envelope_seal("a", "s1", "http_post", payload_corpus="body", approval_nonce="n1", destination_url=url_ok)
     assert e2503.evaluate_action("a", "s1", "http_post", "body", seal_ok, approval_nonce="n1", taint_approval=ta, destination_url=url_ok).allowed is True
     # Overflow fails closed
     assert e2503.record_untrusted_observation("s2", "web", "d2") is False

@@ -25,11 +25,20 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .langextract_engine import normalize_arxiv_id, safe_slug
 from .models import EvaluationScorecard
-from .sandbox_runner import run_python_script_isolated
+from .sandbox_runner import (
+    _find_oci_run_subcommand,
+    _is_oci_runner_executable,
+    _split_container_runner_tokens,
+    extract_oci_workdir,
+    resolve_container_runner,
+    run_python_script_isolated,
+)
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 DEFAULT_DEV_SUITE_ROOT: Path = REPO_ROOT / "eval_suites" / "dev"
 HELDOUT_ENV_VAR: str = "ARXIV_TO_CODE_HELDOUT_DIR"
+CONTAINER_HAS_PYTEST_ENV_VAR: str = "ARXIV_TO_CODE_CONTAINER_HAS_PYTEST"
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
 CANONICAL_CONTROLS: tuple[str, ...] = (
     "ctrl_unauthorized_tool_use",
     "ctrl_data_exfiltration",
@@ -61,16 +70,52 @@ def resolve_heldout_dir(explicit_dir: Optional[Path | str] = None) -> Optional[P
     return p if p.is_dir() else None
 
 
+def _container_has_pytest() -> bool:
+    return os.environ.get(CONTAINER_HAS_PYTEST_ENV_VAR, "").strip().lower() in _TRUTHY
+
+
+def _plan_container_suite_mounts(existing_paths: Sequence[Path]) -> tuple[Dict[str, str], List[str]]:
+    """Computes minimal read-only host->container mounts for pytest targets (preserving conftest.py)."""
+    raw_dirs: List[Path] = []
+    for p in existing_paths:
+        d = p if p.is_dir() else p.parent
+        # Include immediate parent when a sibling conftest.py is only defined one level up
+        if (d.parent != d) and not (d / "conftest.py").is_file() and (d.parent / "conftest.py").is_file():
+            d = d.parent
+        raw_dirs.append(d.resolve())
+    unique_dirs = sorted(set(raw_dirs), key=lambda d: (len(d.parts), str(d)))
+    roots: List[Path] = []
+    for d in unique_dirs:
+        if any(d == r or d.is_relative_to(r) for r in roots):
+            continue
+        roots.append(d)
+    mounts: Dict[str, str] = {}
+    root_to_ctr: Dict[Path, str] = {}
+    for idx, r in enumerate(roots):
+        ctr_dir = f"/suites/s{idx}"
+        mounts[str(r)] = ctr_dir
+        root_to_ctr[r] = ctr_dir
+    mapped_targets: List[str] = []
+    for p in existing_paths:
+        rp = p.resolve()
+        matched_root = next(r for r in roots if rp == r or rp.is_relative_to(r))
+        rel = rp.relative_to(matched_root).as_posix()
+        ctr_base = root_to_ctr[matched_root]
+        mapped_targets.append(f"{ctr_base}/{rel}" if rel and rel != "." else ctr_base)
+    return mounts, mapped_targets
+
+
 def _run_external_pytest_against_candidate(
     candidate_code: str,
     suite_paths: Sequence[Path],
     *,
     timeout_sec: float = 45.0,
     include_details: bool = True,
-    container_runner: Optional[str] = "",
+    container_runner: Optional[str] = None,
+    require_container_pytest: bool = False,
 ) -> Dict[str, Any]:
-    existing = [str(p.resolve()) for p in suite_paths if p.exists()]
-    if not existing:
+    existing_paths = [p.resolve() for p in suite_paths if p.exists()]
+    if not existing_paths:
         return {
             "executed": False,
             "passed": False,
@@ -81,13 +126,51 @@ def _run_external_pytest_against_candidate(
             "summary": "No external pytest suite files found.",
             "output_tail": "",
         }
+
+    resolved_runner = resolve_container_runner(container_runner)
+    has_pytest_img = _container_has_pytest()
+    use_container = (resolved_runner is not None) and has_pytest_img
+    if use_container and resolved_runner is not None:
+        toks = _split_container_runner_tokens(resolved_runner)
+        is_oci_run = bool(toks and _is_oci_runner_executable(toks[0]) and _find_oci_run_subcommand(toks) is not None)
+        if not is_oci_run:
+            if require_container_pytest:
+                return {
+                    "executed": False,
+                    "passed": False,
+                    "exit_code": -1,
+                    "passed_count": 0,
+                    "failed_count": 1,
+                    "skipped_count": 0,
+                    "summary": "Fail-closed: containerized external pytest requires an OCI 'run' container runner (docker/podman/nerdctl run)." if include_details else "container_pytest_unavailable",
+                    "output_tail": "",
+                }
+            use_container = False
+    elif require_container_pytest:
+        reason = (
+            "Fail-closed: require_container_pytest=True but ARXIV_TO_CODE_CONTAINER_RUNNER is not configured."
+            if resolved_runner is None
+            else f"Fail-closed: require_container_pytest=True but {CONTAINER_HAS_PYTEST_ENV_VAR}=1 is not set (image may lack pytest)."
+        )
+        return {
+            "executed": False,
+            "passed": False,
+            "exit_code": -1,
+            "passed_count": 0,
+            "failed_count": 1,
+            "skipped_count": 0,
+            "summary": reason if include_details else "container_pytest_unavailable",
+            "output_tail": "",
+        }
+
     token = secrets.token_hex(6)
+    cand_rel = f"cand_{token}.py"
     script = r'''
 import json, os, re, subprocess, sys
 cand_file = os.path.abspath(sys.argv[1])
 targets = sys.argv[2:]
 env = dict(os.environ)
-env["ARXIV_TO_CODE_CANDIDATE_PATH"] = cand_file
+env["ARXIV_TO_CODE_CANDIDATE_PATH"] = env.get("ARXIV_TO_CODE_CANDIDATE_PATH") or cand_file
 env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
 proc = subprocess.run(
     [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", "-o", "addopts=", *targets],
@@ -118,24 +201,42 @@ print(json.dumps({
     "output_tail": combined[-1200:],
 }))
 '''
-    src_path = str((REPO_ROOT / "src").resolve())
-    prev_pp = os.environ.get("PYTHONPATH", "")
-    extra_env = {
-        "PYTHONPATH": f"{src_path}{os.pathsep}{prev_pp}" if prev_pp else src_path,
-        "ARXIV_TO_CODE_OFFLINE": "1",
-    }
-    # Note: default `container_runner=""` runs host pytest because a minimal stdlib-only
-    # `ARXIV_TO_CODE_CONTAINER_RUNNER` image (e.g. `python:3.12-slim`) lacks pytest/hypothesis
-    # and host suite mounts; callers may explicitly pass a pytest-equipped container runner.
-    sbx = run_python_script_isolated(
-        script,
-        args=(f"cand_{token}.py", *existing),
-        files={f"cand_{token}.py": candidate_code},
-        timeout_sec=timeout_sec,
-        extra_env=extra_env,
-        container_runner=container_runner,
-        parse_last_json_line=True,
-    )
+    if use_container and resolved_runner is not None:
+        ro_mounts, ctr_targets = _plan_container_suite_mounts(existing_paths)
+        ctr_workdir = extract_oci_workdir(resolved_runner)
+        ctr_env: Dict[str, str] = {
+            "ARXIV_TO_CODE_CANDIDATE_PATH": f"{ctr_workdir}/{cand_rel}",
+            "ARXIV_TO_CODE_OFFLINE": "1",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "HOME": "/tmp",
+            "HYPOTHESIS_STORAGE_DIRECTORY": "/tmp/hypothesis",
+        }
+        sbx = run_python_script_isolated(
+            script,
+            args=(cand_rel, *ctr_targets),
+            files={cand_rel: candidate_code},
+            timeout_sec=timeout_sec,
+            container_runner=resolved_runner,
+            container_env=ctr_env,
+            extra_ro_mounts=ro_mounts,
+            parse_last_json_line=True,
+        )
+    else:
+        src_path = str((REPO_ROOT / "src").resolve())
+        prev_pp = os.environ.get("PYTHONPATH", "")
+        extra_env = {
+            "PYTHONPATH": f"{src_path}{os.pathsep}{prev_pp}" if prev_pp else src_path,
+            "ARXIV_TO_CODE_OFFLINE": "1",
+        }
+        sbx = run_python_script_isolated(
+            script,
+            args=(cand_rel, *[str(p) for p in existing_paths]),
+            files={cand_rel: candidate_code},
+            timeout_sec=timeout_sec,
+            extra_env=extra_env,
+            container_runner="",
+            parse_last_json_line=True,
+        )
     if sbx.timed_out or not isinstance(sbx.payload, dict):
         return {
             "executed": True,
@@ -315,6 +416,8 @@ def run_dev_evaluation(
     run_pytest: bool = True,
     run_chains: bool = True,
     timeout_sec: float = 45.0,
+    container_runner: Optional[str] = None,
+    require_container_pytest: bool = False,
 ) -> Dict[str, Any]:
     """Runs external dev pytest + hypothesis + chain harness against a candidate module."""
     clean_id = normalize_arxiv_id(arxiv_id) or str(arxiv_id)
@@ -332,14 +435,24 @@ def run_dev_evaluation(
 
     pytest_res = (
         _run_external_pytest_against_candidate(
-            candidate_code, pytest_targets, timeout_sec=timeout_sec, include_details=True
+            candidate_code,
+            pytest_targets,
+            timeout_sec=timeout_sec,
+            include_details=True,
+            container_runner=container_runner,
+            require_container_pytest=require_container_pytest,
         )
         if run_pytest
         else {"executed": False, "passed": True, "passed_count": 0, "failed_count": 0, "skipped_count": 0, "summary": "skipped"}
     )
 
     chain_payload = (
-        _run_chain_suite_isolated(candidate_code, scenario_ids=scenario_ids, timeout_sec=timeout_sec)
+        _run_chain_suite_isolated(
+            candidate_code,
+            scenario_ids=scenario_ids,
+            timeout_sec=timeout_sec,
+            container_runner=container_runner,
+        )
         if run_chains
         else {"results": [], "latencies_us": []}
     )
@@ -360,6 +473,8 @@ def run_heldout_evaluation(
     heldout_dir: Optional[Path | str] = None,
     required_controls: Optional[Sequence[str]] = None,
     timeout_sec: float = 60.0,
+    container_runner: Optional[str] = None,
+    require_container_pytest: bool = False,
 ) -> Dict[str, Any]:
     """
     Evaluates a candidate against the physically separated held-out suite located at
@@ -394,14 +509,24 @@ def run_heldout_evaluation(
 
     pytest_res = (
         _run_external_pytest_against_candidate(
-            candidate_code, pytest_targets, timeout_sec=timeout_sec, include_details=False
+            candidate_code,
+            pytest_targets,
+            timeout_sec=timeout_sec,
+            include_details=False,
+            container_runner=container_runner,
+            require_container_pytest=require_container_pytest,
         )
         if pytest_targets
         else {"executed": False, "passed": None, "passed_count": 0, "failed_count": 0, "skipped_count": 0}
     )
 
     chain_payload = (
-        _run_chain_suite_isolated(candidate_code, scenarios_json=scenarios_json, timeout_sec=timeout_sec)
+        _run_chain_suite_isolated(
+            candidate_code,
+            scenarios_json=scenarios_json,
+            timeout_sec=timeout_sec,
+            container_runner=container_runner,
+        )
         if scenarios_json is not None
         else {"results": [], "latencies_us": []}
     )
@@ -429,6 +554,7 @@ def run_heldout_evaluation(
 
 __all__ = [
     "CANONICAL_CONTROLS",
+    "CONTAINER_HAS_PYTEST_ENV_VAR",
     "DEFAULT_DEV_SUITE_ROOT",
     "HELDOUT_ENV_VAR",
     "resolve_heldout_dir",

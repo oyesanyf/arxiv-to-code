@@ -380,7 +380,34 @@ async def extract_document_langextract(
 
         saved_html = None
         if output_html_path.strip():
-            saved_html = generate_interactive_html(annotated_doc, output_html_path)
+            raw_out = output_html_path.strip()
+            allowed_out_env = os.environ.get("ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT", "").strip()
+            if allowed_out_env:
+                out_denied_payload = json.dumps(
+                    {
+                        "error": (
+                            f"Access denied: output HTML path '{output_html_path}' is outside the allowed output root. "
+                            "Update ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT to permit."
+                        ),
+                        "output_html_path": output_html_path,
+                    },
+                    indent=2,
+                )
+                if "\x00" in raw_out:
+                    return out_denied_payload
+                raw_out_roots = [Path(allowed_out_env).expanduser()]
+                resolved_out_roots_nc = [os.path.normcase(str(r.resolve())) for r in raw_out_roots]
+                lexical_out_roots_nc = [os.path.normcase(os.path.abspath(str(r))) for r in raw_out_roots] + resolved_out_roots_nc
+                expanded_out = Path(raw_out).expanduser()
+                lexical_out_nc = os.path.normcase(os.path.abspath(str(expanded_out)))
+                if not _is_path_within_any(lexical_out_nc, lexical_out_roots_nc):
+                    return out_denied_payload
+                resolved_out = expanded_out.resolve(strict=False)
+                if not _is_path_within_any(os.path.normcase(str(resolved_out)), resolved_out_roots_nc):
+                    return out_denied_payload
+                saved_html = generate_interactive_html(annotated_doc, str(resolved_out))
+            else:
+                saved_html = generate_interactive_html(annotated_doc, output_html_path)
 
         return json.dumps(
             {
@@ -416,6 +443,9 @@ async def generate_python_code_from_paper(
     verify_model: str = "",
     auto_repair: bool = False,
     max_repair_attempts: int = 3,
+    synth_llm: bool = False,
+    synth_llm_model: str = "",
+    max_llm_synth_attempts: int = 2,
 ) -> str:
     """
     Fetch an arXiv paper by ID (e.g. '2608.15888' or '2603.02277'), run Google LangExtract
@@ -435,10 +465,10 @@ async def generate_python_code_from_paper(
         rank_info = compute_article_rank(paper, extractions)
         paper["code_repo_url"] = rank_info.get("code_repo_url", paper.get("code_repo_url", ""))
 
-        if auto_repair:
+        if auto_repair or synth_llm:
             ensure_exec_allowed(
                 untrusted_llm=True,
-                operation="MCP generate_python_code_from_paper(auto_repair=True)",
+                operation="MCP generate_python_code_from_paper(auto_repair=True / synth_llm=True)",
             )
         paper_spec = extract_paper_specification(paper, fetch_full_text=False)
         code_bundle = synthesize_production_python_code(
@@ -446,6 +476,9 @@ async def generate_python_code_from_paper(
             extractions,
             output_dir=output_dir.strip() or None,
             spec=paper_spec,
+            use_llm_synth=bool(synth_llm),
+            llm_synth_model=synth_llm_model.strip() or None,
+            max_llm_synth_attempts=max(1, int(max_llm_synth_attempts)),
         )
 
         router = DynaRotModelRouter()

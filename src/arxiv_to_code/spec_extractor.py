@@ -42,6 +42,7 @@ import os
 import re
 import tarfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -631,6 +632,168 @@ def _classify_paper_role(title: str, summary: str, full_text: str) -> str:
     return "other"
 
 
+_LATEX_UNWRAP_COMMANDS: Tuple[str, ...] = (
+    "textbf",
+    "emph",
+    "textit",
+    "texttt",
+    "text",
+    "mathrm",
+    "mathcal",
+    "mathsf",
+    "mathbf",
+    "mathit",
+    "operatorname",
+    "underline",
+    "textsc",
+    "textsf",
+    "textrm",
+)
+
+_LATEX_DROP_WITH_ARG_RE = re.compile(
+    r"\\(?:label|cite[a-zA-Z]*\*?)\s*(?:\[[^\]]*\]\s*)*\{[^{}]*\}"
+)
+_LATEX_OPERATOR_MAP: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\\sqcap(?![a-zA-Z])"), " sqcap "),
+    (re.compile(r"\\sqcup(?![a-zA-Z])"), " sqcup "),
+    (re.compile(r"\\cap(?![a-zA-Z])"), " cap "),
+    (re.compile(r"\\cup(?![a-zA-Z])"), " cup "),
+    (re.compile(r"\\oplus(?![a-zA-Z])"), " oplus "),
+    (re.compile(r"\\(?:land|wedge)(?![a-zA-Z])"), " and "),
+    (re.compile(r"\\(?:lor|vee)(?![a-zA-Z])"), " or "),
+    (re.compile(r"\\(?:iff|Longleftrightarrow)(?![a-zA-Z])"), " iff "),
+    (re.compile(r"\\(?:subseteq)(?![a-zA-Z])"), " subseteq "),
+    (re.compile(r"\\(?:subset)(?![a-zA-Z])"), " subset "),
+    (re.compile(r"\\(?:notin)(?![a-zA-Z])"), " notin "),
+    (re.compile(r"\\(?:in)(?![a-zA-Z])"), " in "),
+    (re.compile(r"\\(?:neq)(?![a-zA-Z])"), " != "),
+    (re.compile(r"\\(?:leq|le)(?![a-zA-Z])"), " <= "),
+    (re.compile(r"\\(?:geq|ge)(?![a-zA-Z])"), " >= "),
+    (re.compile(r"\\(?:rightarrow|to)(?![a-zA-Z])"), " -> "),
+    (re.compile(r"\\Rightarrow(?![a-zA-Z])"), " => "),
+    (re.compile(r"\\(?:times|cdot)(?![a-zA-Z])"), " * "),
+    (re.compile(r"\\setminus(?![a-zA-Z])"), " setminus "),
+    (re.compile(r"\\(?:mid|vert)(?![a-zA-Z])"), " | "),
+)
+_UNICODE_OPERATOR_MAP: Tuple[Tuple[str, str], ...] = (
+    ("\u2293", " sqcap "),
+    ("\u2294", " sqcup "),
+    ("\u2229", " cap "),
+    ("\u222a", " cup "),
+    ("\u2295", " oplus "),
+    ("\u2227", " and "),
+    ("\u2228", " or "),
+    ("\u21d4", " iff "),
+    ("\u2286", " subseteq "),
+    ("\u2282", " subset "),
+    ("\u2209", " notin "),
+    ("\u2208", " in "),
+    ("\u2260", " != "),
+    ("\u2264", " <= "),
+    ("\u2265", " >= "),
+    ("\u2192", " -> "),
+    ("\u21d2", " => "),
+    ("\u00d7", " * "),
+    ("\u22c5", " * "),
+    ("\u2216", " setminus "),
+)
+
+
+def _unwrap_latex_command(text: str, cmd: str) -> str:
+    """Replaces `\\cmd{...}` with its balanced-brace inner content without backtracking."""
+    needle = f"\\{cmd}"
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        idx = text.find(needle, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        # Ignore escaped backslash sequences (e.g. `\\textbf{x}` where `\\` is a line break)
+        bs_count = 0
+        back = idx - 1
+        while back >= 0 and text[back] == "\\":
+            bs_count += 1
+            back -= 1
+        after = idx + len(needle)
+        if bs_count % 2 == 1:
+            out.append(text[pos:after])
+            pos = after
+            continue
+        # Ensure we matched the full command name (not a prefix like \text inside \textbf)
+        if after < n and text[after].isalpha():
+            out.append(text[pos:after])
+            pos = after
+            continue
+        cursor = after
+        while cursor < n and text[cursor].isspace():
+            cursor += 1
+        if cursor >= n or text[cursor] != "{":
+            out.append(text[pos:after])
+            pos = after
+            continue
+        depth = 1
+        scan = cursor + 1
+        while scan < n and depth > 0:
+            ch = text[scan]
+            if ch == "\\" and scan + 1 < n:
+                scan += 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            scan += 1
+        if depth == 0:
+            out.append(text[pos:idx])
+            out.append(text[cursor + 1 : scan - 1])
+            pos = scan
+        else:
+            out.append(text[pos:after])
+            pos = after
+    return "".join(out)
+
+
+def _normalize_latex_for_quote_match(text: str) -> str:
+    """Normalizes LaTeX inline markup for strict fallback quote matching against raw `.tex`.
+
+    Strips math delimiters (`$`, `\\(`, `\\)`, `\\[`, `\\]`), removes `\\label{}`/`\\cite{}`,
+    unwraps common formatting commands (`\\textbf{}`, `\\emph{}`, `\\textit{}`, `\\texttt{}`,
+    `\\text{}`, `\\mathrm{}`, `\\mathcal{}`, `\\mathsf{}`), normalizes `---`/`--` and common
+    operators (`\\sqcap`, `\\cap`, `\\cup`, `\\oplus`, etc.), collapses braces and whitespace,
+    and lowercases. Callers must still enforce minimum normalized length to keep matching strict.
+    """
+    if not text:
+        return ""
+    s = str(text)
+    s = _LATEX_DROP_WITH_ARG_RE.sub(" ", s)
+    for _ in range(6):
+        prev = s
+        for cmd in _LATEX_UNWRAP_COMMANDS:
+            if f"\\{cmd}" in s:
+                s = _unwrap_latex_command(s, cmd)
+        if s == prev:
+            break
+    for pat, repl in _LATEX_OPERATOR_MAP:
+        s = pat.sub(repl, s)
+    for u_ch, repl in _UNICODE_OPERATOR_MAP:
+        if u_ch in s:
+            s = s.replace(u_ch, repl)
+    # Strip math delimiters and LaTeX spacing escapes
+    s = s.replace("$$", " ").replace("$", "")
+    for delim in (r"\(", r"\)", r"\[", r"\]"):
+        s = s.replace(delim, "")
+    s = re.sub(r"\\[,;:! ]", " ", s)
+    s = s.replace(r"\_", "_").replace(r"\%", "%").replace(r"\&", "&")
+    s = s.replace("~", " ")
+    s = s.replace("``", '"').replace("''", '"')
+    s = s.replace("---", "-").replace("--", "-").replace("\u2014", "-").replace("\u2013", "-")
+    s = s.replace("{", "").replace("}", "")
+    s = re.sub(r"\s+", " ", s.lower()).strip()
+    return re.sub(r"\s+([,.;:])", r"\1", s)
+
+
 def validate_spec_citations(
     spec: PaperSpecification,
     parsed_doc: Optional[ParsedPaperDocument] = None,
@@ -641,7 +804,9 @@ def validate_spec_citations(
         s.split(":", 1)[0].strip() for s in spec.source_sections_parsed if s
     }
     known_norm = {k.lower().strip() for k in known_ids if k}
-    full_lc = (parsed_doc.full_text or "").lower() if parsed_doc else ""
+    full_text_raw = (parsed_doc.full_text or "") if parsed_doc else ""
+    full_ws_lc: Optional[str] = None
+    full_latex_norm: Optional[str] = None
 
     def _section_is_known(sec_id: str) -> bool:
         norm = sec_id.lower().strip()
@@ -661,9 +826,21 @@ def validate_spec_citations(
         elif not _section_is_known(step.citation.section_id):
             issues.append(f"Step {step.step_id} cites unknown section {step.citation.section_id!r}")
         if parsed_doc and step.citation.quote and len(step.citation.quote) >= 12 and parsed_doc.full_text_source != "abstract_only":
+            if full_ws_lc is None:
+                full_ws_lc = re.sub(r"\s+", " ", full_text_raw.lower())
             q_norm = re.sub(r"\s+", " ", step.citation.quote.lower()).strip()
-            if q_norm not in re.sub(r"\s+", " ", full_lc):
-                issues.append(f"Step {step.step_id} citation quote not found verbatim in parsed full text")
+            if q_norm not in full_ws_lc:
+                matched_latex = False
+                if parsed_doc.full_text_source == "latex":
+                    q_lx = _normalize_latex_for_quote_match(step.citation.quote)
+                    alnum_len = len(re.sub(r"[^a-z0-9]", "", q_lx))
+                    if len(q_lx) >= 12 and alnum_len >= 10:
+                        if full_latex_norm is None:
+                            full_latex_norm = _normalize_latex_for_quote_match(full_text_raw)
+                        if q_lx in full_latex_norm:
+                            matched_latex = True
+                if not matched_latex:
+                    issues.append(f"Step {step.step_id} citation quote not found verbatim in parsed full text")
 
     for asm in spec.assumptions:
         if not asm.citation.section_id.strip():
@@ -916,6 +1093,22 @@ def _parse_strict_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _normalize_ollama_endpoint(endpoint: Optional[str]) -> Optional[str]:
+    """Validates an Ollama HTTP(S) base URL and strips trailing `/api/generate` or `/api/chat`."""
+    raw = str(endpoint or "")
+    if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in raw.strip()):
+        return None
+    base_ep = raw.strip().rstrip("/")
+    for suffix in ("/api/generate", "/api/chat"):
+        if base_ep.lower().endswith(suffix):
+            base_ep = base_ep[: -len(suffix)].rstrip("/")
+            break
+    parsed = urllib.parse.urlparse(base_ep)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    return base_ep
+
+
 def _resolve_spec_llm_target(
     endpoint: Optional[str],
     model: Optional[str],
@@ -927,11 +1120,14 @@ def _resolve_spec_llm_target(
     if _is_offline():
         return None, None, "offline_mode"
 
-    eff_endpoint = (
+    raw_endpoint = (
         str(endpoint).strip()
         if endpoint is not None and str(endpoint).strip()
         else os.environ.get("LOCAL_OLLAMA_ENDPOINT", "http://127.0.0.1:11434").strip() or "http://127.0.0.1:11434"
     )
+    eff_endpoint = _normalize_ollama_endpoint(raw_endpoint)
+    if eff_endpoint is None:
+        return None, None, "ollama_invalid_endpoint"
     if model is not None and str(model).strip():
         return eff_endpoint, sanitize_model_tag(str(model).strip()), "explicit_model"
 
@@ -970,14 +1166,13 @@ def _invoke_ollama_spec_json(
     model_tag: str,
     prompt: str,
     timeout_sec: float = 60.0,
+    *,
+    num_predict: int = 1200,
+    user_agent: str = "ArxivToCode-SpecExtractor/1.0",
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Calls local Ollama `/api/generate` (with `/api/chat` fallback) in strict JSON mode."""
-    base_ep = str(endpoint or "").strip().rstrip("/")
-    for suffix in ("/api/generate", "/api/chat"):
-        if base_ep.lower().endswith(suffix):
-            base_ep = base_ep[: -len(suffix)].rstrip("/")
-            break
-    if not base_ep.lower().startswith(("http://", "https://")):
+    base_ep = _normalize_ollama_endpoint(endpoint)
+    if base_ep is None:
         return None, "ollama_invalid_endpoint"
 
     clean_model = sanitize_model_tag(model_tag)
@@ -985,11 +1180,12 @@ def _invoke_ollama_spec_json(
     opener = build_no_proxy_opener()
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "ArxivToCode-SpecExtractor/1.0",
+        "User-Agent": user_agent,
     }
 
-    num_ctx = min(8192, max(4096, (len(prompt) // 3) + 1600))
-    num_predict = 1200
+    eff_predict = max(256, int(num_predict))
+    num_ctx = min(12288, max(4096, (len(prompt) // 3) + eff_predict + 400))
+    num_predict = eff_predict
 
     def _call_chat() -> Tuple[Optional[Dict[str, Any]], str]:
         chat_url = f"{base_ep}/api/chat"

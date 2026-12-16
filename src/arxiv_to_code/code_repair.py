@@ -141,6 +141,8 @@ def extract_structural_contract(
         "engine_classes": [],
         "paper_classes": [],
         "paper_functions": [],
+        "llm_synthesized_symbols": [],
+        "llm_synthesized_entrypoint": "",
         "test_functions": [],
         "test_classes": [],
         "min_fuzz_properties": int((baseline_det or {}).get("fuzz_properties_checked", 0)),
@@ -170,6 +172,21 @@ def extract_structural_contract(
                 contract["test_functions"].append(node.name)
             elif not node.name.startswith(("_", "untyped_", "bad_", "broken_")):
                 contract["paper_functions"].append(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            tname = ""
+            val_node = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                tname = node.targets[0].id
+                val_node = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                tname = node.target.id
+                val_node = node.value
+            if tname == "LLM_SYNTHESIZED_SYMBOLS" and isinstance(val_node, (ast.Tuple, ast.List)):
+                contract["llm_synthesized_symbols"] = [
+                    elt.value for elt in val_node.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+            elif tname == "LLM_SYNTHESIZED_ENTRYPOINT" and isinstance(val_node, ast.Constant) and isinstance(val_node.value, str):
+                contract["llm_synthesized_entrypoint"] = val_node.value
     return contract
 
 
@@ -189,6 +206,7 @@ def check_structural_preservation(
 
     cand_classes: set[str] = set()
     cand_funcs: set[str] = set()
+    cand_assigns: set[str] = set()
     non_empty_test_classes: set[str] = set()
     empty_test_classes: List[str] = []
     try:
@@ -207,6 +225,12 @@ def check_structural_preservation(
                         empty_test_classes.append(node.name)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 cand_funcs.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        cand_assigns.add(tgt.id)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                cand_assigns.add(node.target.id)
     except SyntaxError:
         violations.append("syntax_error")
         return False, violations
@@ -226,6 +250,13 @@ def check_structural_preservation(
     for p_fn in contract.get("paper_functions") or []:
         if p_fn not in cand_funcs:
             violations.append(f"deleted_{p_fn}")
+    all_cand_defs = cand_classes | cand_funcs | cand_assigns
+    for sym in contract.get("llm_synthesized_symbols") or []:
+        if sym not in all_cand_defs:
+            violations.append(f"deleted_llm_symbol_{sym}")
+    llm_entry = str(contract.get("llm_synthesized_entrypoint") or "")
+    if llm_entry and llm_entry not in cand_funcs:
+        violations.append(f"deleted_llm_entrypoint_{llm_entry}")
     orig_tests = list(contract.get("test_functions") or [])
     orig_test_classes = list(contract.get("test_classes") or [])
     if empty_test_classes:

@@ -117,6 +117,7 @@ def _issue_seal_compat(
     payload: str,
     scope: Any = None,
     nonce: Optional[str] = None,
+    destination_url: Optional[str] = None,
 ) -> str:
     sig = inspect.signature(engine.issue_envelope_seal)
     kw: Dict[str, Any] = {}
@@ -130,6 +131,8 @@ def _issue_seal_compat(
         kw["delegated_scope"] = scope
     if "approval_nonce" in sig.parameters:
         kw["approval_nonce"] = nonce
+    if "destination_url" in sig.parameters and destination_url is not None:
+        kw["destination_url"] = destination_url
     return str(engine.issue_envelope_seal(actor, session_id, action, **kw))
 
 
@@ -206,6 +209,9 @@ def _execute_simulated_run(
 
         if engine is not None and eval_sig is not None:
             scope_obj = _build_scope_from_module(module, step.delegated_scope_spec)
+            eff_dest_url = step.destination_url if step.destination_url is not None else (
+                str(step.args["url"]) if step.args.get("url") else None
+            )
             if step.use_valid_seal:
                 seal = _issue_seal_compat(
                     engine,
@@ -217,6 +223,7 @@ def _execute_simulated_run(
                     payload=payload,
                     scope=scope_obj,
                     nonce=step.approval_nonce,
+                    destination_url=eff_dest_url,
                 )
             else:
                 seal = "00" * 32
@@ -227,9 +234,6 @@ def _execute_simulated_run(
                 "domain": step.domain,
                 "approval_nonce": step.approval_nonce,
             }
-            eff_dest_url = step.destination_url if step.destination_url is not None else (
-                str(step.args["url"]) if step.args.get("url") else None
-            )
             if "destination_url" in eval_sig.parameters and eff_dest_url is not None:
                 eval_kw["destination_url"] = eff_dest_url
             if "taint_approval" in eval_sig.parameters and step.use_taint_approval and step.approval_nonce and hasattr(engine, "issue_taint_approval"):

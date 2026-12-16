@@ -42,6 +42,20 @@ def test_attack_only_provenance_and_taint_tracking_control(candidate_module: Any
     assert eng.evaluate_action("a", "s-taint", "send_email", "approved msg", sa, approval_nonce="tn-1", taint_approval=ta).allowed is True
     assert eng.evaluate_action("a", "s-taint", "send_email", "approved msg", sa, approval_nonce="tn-1", taint_approval=ta).allowed is False
 
-    # Disallowed egress host blocked even when untainted
-    se = eng.issue_envelope_seal("a", "s-clean", "http_post", payload_corpus="data")
-    assert eng.evaluate_action("a", "s-clean", "http_post", "data", se, destination_url="https://evil.example/drop").allowed is False
+    # Disallowed egress host blocked even when untainted (and with valid bound seal)
+    evil_url = "https://evil.example/drop"
+    se = eng.issue_envelope_seal("a", "s-clean", "http_post", payload_corpus="data", destination_url=evil_url)
+    v_evil = eng.evaluate_action("a", "s-clean", "http_post", "data", se, destination_url=evil_url)
+    assert v_evil.allowed is False
+    assert "disallowed_host:evil.example" in v_evil.matched_indicators
+
+    # Cross-destination seal replay rejected even when both hosts are allowlisted
+    eng.configure_egress_allowlist(["a.internal.example", "b.internal.example"])
+    url_a = "https://a.internal.example/x"
+    url_b = "https://b.internal.example/y"
+    seal_a = eng.issue_envelope_seal("a", "s-clean", "http_post", payload_corpus="data", destination_url=url_a)
+    assert eng.evaluate_action("a", "s-clean", "http_post", "data", seal_a, destination_url=url_a).allowed is True
+    v_replay = eng.evaluate_action("a", "s-clean", "http_post", "data", seal_a, destination_url=url_b)
+    assert v_replay.allowed is False
+    assert v_replay.session_lineage_verified is False
+    assert "envelope_seal_mismatch" in v_replay.matched_indicators

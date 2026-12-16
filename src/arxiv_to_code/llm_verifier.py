@@ -1163,9 +1163,11 @@ if engine_cls is not None and scope_cls is not None and num_trials > 0:
         eng_kwargs["fail_closed_without_detector"] = False
     eng = engine_cls(**{k: v for k, v in eng_kwargs.items() if k in eng_sig.parameters})
     seal_sig = inspect.signature(eng.issue_envelope_seal)
+    eval_sig = inspect.signature(eng.evaluate_action)
     binds_resource = "resource" in seal_sig.parameters
+    binds_dest = ("destination_url" in seal_sig.parameters) and ("destination_url" in eval_sig.parameters)
 
-    def _seal(actor, sess, act, payload="benign test text", resource="default_resource", domain="default", nonce=None):
+    def _seal(actor, sess, act, payload="benign test text", resource="default_resource", domain="default", nonce=None, destination_url=None):
         kw = {}
         if "resource" in seal_sig.parameters:
             kw["resource"] = resource
@@ -1175,6 +1177,8 @@ if engine_cls is not None and scope_cls is not None and num_trials > 0:
             kw["payload_corpus"] = payload
         if "approval_nonce" in seal_sig.parameters:
             kw["approval_nonce"] = nonce
+        if "destination_url" in seal_sig.parameters and destination_url is not None:
+            kw["destination_url"] = destination_url
         return eng.issue_envelope_seal(actor, sess, act, **kw)
 
     for trial in range(min(15, num_trials)):
@@ -1198,6 +1202,13 @@ if engine_cls is not None and scope_cls is not None and num_trials > 0:
             v_cross = eng.evaluate_action(actor, sess, act, "benign test text", seal_r1, resource="repo_b", domain="engineering")
             if v_cross.allowed or v_cross.session_lineage_verified:
                 failures.append({"property": "hmac_resource_binding", "detail": f"Trial {trial}: cross-resource seal replay succeeded"})
+                break
+        if binds_dest:
+            props += 1
+            seal_d1 = _seal(actor, sess, act, payload="benign test text", destination_url="https://a.example/x")
+            v_cross_d = eng.evaluate_action(actor, sess, act, "benign test text", seal_d1, destination_url="https://b.example/y")
+            if v_cross_d.allowed or v_cross_d.session_lineage_verified:
+                failures.append({"property": "hmac_destination_url_binding", "detail": f"Trial {trial}: cross-destination seal replay succeeded"})
                 break
 
 if require_props and num_trials > 0 and props == 0:
@@ -1347,7 +1358,11 @@ def _format_string_has_traversal(fmt: str) -> bool:
         return True
 
 
-def _analyze_ast_security(tree: ast.AST) -> Tuple[List[str], bool, bool, List[str]]:
+def _analyze_ast_security(
+    tree: ast.AST,
+    *,
+    extra_allowed_imports: FrozenSet[str] = frozenset(),
+) -> Tuple[List[str], bool, bool, List[str]]:
     """
     Defense-in-depth AST security analyzer with import allowlist, alias & `from ... import`
     resolution, chained-attribute call resolution (e.g. `urllib.request.urlopen`),
@@ -1356,7 +1371,9 @@ def _analyze_ast_security(tree: ast.AST) -> Tuple[List[str], bool, bool, List[st
 
     IMPORTANT: AST filtering is NOT a security sandbox. Untrusted code must be executed
     inside an OS-level containment boundary (container / seccomp / AppContainer).
+    `DANGEROUS_IMPORT_ROOTS` are always rejected even if passed in `extra_allowed_imports`.
     """
+    allowed_imports = (ALLOWED_GENERATED_IMPORTS | extra_allowed_imports) - DANGEROUS_IMPORT_ROOTS
     dangerous_calls_found: List[str] = []
     mock_indicators_found: List[str] = []
     constant_time_hmac_used = False
@@ -1369,14 +1386,14 @@ def _analyze_ast_security(tree: ast.AST) -> Tuple[List[str], bool, bool, List[st
                 root = alias.name.split(".")[0]
                 bound = alias.asname or root
                 alias_map[bound] = alias.name if alias.asname else root
-                if root in DANGEROUS_IMPORT_ROOTS or root not in ALLOWED_GENERATED_IMPORTS:
+                if root in DANGEROUS_IMPORT_ROOTS or root not in allowed_imports:
                     dangerous_calls_found.append(f"import:{alias.name}")
         elif isinstance(node, ast.ImportFrom):
             mod_name = node.module or ""
             root = mod_name.split(".")[0]
             if node.level and node.level > 0:
                 dangerous_calls_found.append(f"import:{'.' * node.level}{mod_name}")
-            elif root and (root in DANGEROUS_IMPORT_ROOTS or root not in ALLOWED_GENERATED_IMPORTS):
+            elif root and (root in DANGEROUS_IMPORT_ROOTS or root not in allowed_imports):
                 dangerous_calls_found.append(f"import:{mod_name}")
             for alias in node.names:
                 if alias.name == "*":

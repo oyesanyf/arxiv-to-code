@@ -697,7 +697,7 @@ def _synthesize_companion_spec_lean(params: PythonSpecParameters, module_name: s
     paper_id_esc = _lean_escape_str(params.arxiv_paper_id)
     rule_id_esc = _lean_escape_str(params.arxiv_rule_id)
     det_status_esc = _lean_escape_str(params.detector_status)
-    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control")
+    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized")
 
     ind_theorem = (
         "theorem coupled_indicators_valid :\n"
@@ -936,7 +936,7 @@ def _verify_spec_coupling(params: PythonSpecParameters, spec_lean_text: str) -> 
         mismatches.append(params.parse_error or "Python AST invalid")
     if not params.has_delegation_scope or not params.has_meet_method:
         mismatches.append("Missing DelegationScope.meet() semilattice in Python source")
-    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control")
+    allows_zero_ind = params.detector_status in ("no_detector_implemented", "behavioral_candidate_control", "llm_spec_synthesized")
     if not params.indicators and not allows_zero_ind:
         mismatches.append("MULTI_TOKEN_TECHNICAL_INDICATORS missing or empty in Python AST")
 

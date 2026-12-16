@@ -192,7 +192,9 @@ from .ollama_provisioner import (
     select_dynamic_provision_targets,
 )
 from .python_code_generator import (
+    REGISTERED_PAPER_EMITTERS,
     derive_multi_token_indicators,
+    synthesize_algorithm_from_spec_with_llm,
     synthesize_deterministic_scoring_script,
     synthesize_production_code,
     synthesize_production_python_code,
@@ -262,6 +264,7 @@ __all__ = [
     "ParameterSpec",
     "PlaybookLesson",
     "PythonSpecParameters",
+    "REGISTERED_PAPER_EMITTERS",
     "RLVRGroup",
     "RLVRTrajectory",
     "RankingWeights",
@@ -382,6 +385,7 @@ __all__ = [
     "size_glm_by_hardware",
     "size_models_by_available_memory",
     "strip_think_tags",
+    "synthesize_algorithm_from_spec_with_llm",
     "synthesize_deterministic_scoring_script",
     "synthesize_production_code",
     "synthesize_production_python_code",
