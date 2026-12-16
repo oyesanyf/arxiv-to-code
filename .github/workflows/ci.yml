@@ -22,7 +22,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest ruff mypy
+          pip install -e . pytest hypothesis pypdf ruff mypy
 
       - name: Lint Repository Source & Tests with Ruff
         run: |
@@ -38,7 +38,7 @@ jobs:
 
       - name: Verify Organized Workspace + Evolution + Mypy/Fuzz/Auto-Repair CLI
         run: |
-          python arixv_to_code.py --arxiv-id 2608.15888 --evolves --evolve-count 2 --generations 2 --islands 2 --verify-llm --auto-repair --no-progress
+          python arixv_to_code.py --arxiv-id 2608.15888 --evolves --evolve-count 2 --generations 2 --islands 2 --verify-llm --auto-repair --allow-unsandboxed-exec --no-progress
           test -f generated/INDEX.md
           test -f generated/MANIFEST.json
 
@@ -56,18 +56,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Kernel-Check ArXiv-to-Code Lean 4 Theorems via Lake
-        working-directory: formal/lean4
         shell: bash
         run: |
-          lake --version
-          lake build
-          python3 - <<'PY'
-          import pathlib, re
-          for fname in ("ArxivToCode.lean", "NextGenRLInvariants.lean"):
-              raw = pathlib.Path(fname).read_text(encoding="utf-8")
-              no_block = re.sub(r"/-.*?-/", "", raw, flags=re.S)
-              code = re.sub(r"--[^\n]*", "", no_block)
-              assert not re.search(r"\bsorry\b", code), f"Found sorry in {fname}"
-              assert not re.search(r"(?m)^\s*axiom\b", code), f"Found axiom in {fname}"
-          print("Zero sorry and zero custom axioms verified across Lean 4 modules.")
-          PY
+          (cd formal/lean4 && lake --version && lake build && lake env leanchecker NextGenRLInvariants)
+          python3 scripts/check_lean_axioms.py --project-dir formal/lean4 --lib NextGenRLInvariants --modules NextGenRLInvariants

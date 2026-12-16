@@ -139,6 +139,8 @@ def extract_structural_contract(
         "has_scan_fn": False,
         "has_benchmark": False,
         "engine_classes": [],
+        "paper_classes": [],
+        "paper_functions": [],
         "test_functions": [],
         "test_classes": [],
         "min_fuzz_properties": int((baseline_det or {}).get("fuzz_properties_checked", 0)),
@@ -153,17 +155,21 @@ def extract_structural_contract(
         if isinstance(node, ast.ClassDef):
             if node.name == "DelegationScope":
                 contract["has_delegation_scope"] = True
-            if node.name.startswith("ArxivAlgorithmEngine_"):
+            elif node.name.startswith("ArxivAlgorithmEngine_"):
                 contract["engine_classes"].append(node.name)
-            if node.name.startswith("Test"):
+            elif node.name.startswith("Test"):
                 contract["test_classes"].append(node.name)
+            elif not node.name.startswith(("_", "Broken", "Bad")):
+                contract["paper_classes"].append(node.name)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name == "scan_and_score_payload":
                 contract["has_scan_fn"] = True
-            if node.name == "run_deterministic_benchmark":
+            elif node.name == "run_deterministic_benchmark":
                 contract["has_benchmark"] = True
-            if node.name.startswith("test_"):
+            elif node.name.startswith("test_"):
                 contract["test_functions"].append(node.name)
+            elif not node.name.startswith(("_", "untyped_", "bad_", "broken_")):
+                contract["paper_functions"].append(node.name)
     return contract
 
 
@@ -183,11 +189,22 @@ def check_structural_preservation(
 
     cand_classes: set[str] = set()
     cand_funcs: set[str] = set()
+    non_empty_test_classes: set[str] = set()
+    empty_test_classes: List[str] = []
     try:
         tree = ast.parse(candidate_code)
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 cand_classes.add(node.name)
+                if node.name.startswith("Test"):
+                    real_methods = [
+                        item for item in node.body
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_")
+                    ]
+                    if real_methods:
+                        non_empty_test_classes.add(node.name)
+                    else:
+                        empty_test_classes.append(node.name)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 cand_funcs.add(node.name)
     except SyntaxError:
@@ -203,20 +220,32 @@ def check_structural_preservation(
     for eng_cls in contract.get("engine_classes") or []:
         if eng_cls not in cand_classes:
             violations.append(f"deleted_{eng_cls}")
+    for p_cls in contract.get("paper_classes") or []:
+        if p_cls not in cand_classes:
+            violations.append(f"deleted_{p_cls}")
+    for p_fn in contract.get("paper_functions") or []:
+        if p_fn not in cand_funcs:
+            violations.append(f"deleted_{p_fn}")
     orig_tests = list(contract.get("test_functions") or [])
     orig_test_classes = list(contract.get("test_classes") or [])
+    if empty_test_classes:
+        violations.append(f"empty_test_classes({','.join(empty_test_classes)})")
     if (orig_tests or orig_test_classes) and not (
-        any(fn.startswith("test_") for fn in cand_funcs) or any(cls.startswith("Test") for cls in cand_classes)
+        any(fn.startswith("test_") for fn in cand_funcs) or bool(non_empty_test_classes)
     ):
         violations.append("deleted_all_pytest_tests")
     if contract.get("require_pytest_executed") and not bool(candidate_det.get("pytest_executed", False)):
         violations.append("bypassed_pytest_execution")
+    cand_tests_total = int(candidate_det.get("runtime_tests_total", 0))
+    if contract.get("has_benchmark") and cand_tests_total <= 0:
+        violations.append("zero_runtime_tests_total")
     min_tests = int(contract.get("min_runtime_tests_total", 0))
-    if min_tests > 0 and int(candidate_det.get("runtime_tests_total", 0)) < min_tests:
-        violations.append(f"reduced_runtime_tests_total({candidate_det.get('runtime_tests_total', 0)}<{min_tests})")
+    if min_tests > 0 and cand_tests_total < min_tests:
+        violations.append(f"reduced_runtime_tests_total({cand_tests_total}<{min_tests})")
     min_props = int(contract.get("min_fuzz_properties", 0))
-    if min_props > 0 and int(candidate_det.get("fuzz_properties_checked", 0)) == 0:
-        violations.append("stripped_fuzzable_properties")
+    cand_props = int(candidate_det.get("fuzz_properties_checked", 0))
+    if min_props > 0 and cand_props < min_props:
+        violations.append(f"reduced_fuzz_properties({cand_props}<{min_props})")
 
     return len(violations) == 0, violations
 
@@ -234,7 +263,7 @@ def count_layer1_gates_passed(det_checks: Dict[str, Any]) -> Tuple[int, int]:
         bool(det_checks.get("fuzz_passed", False)),
         bool(det_checks.get("pytest_passed", False)),
         det_checks.get("runtime_error") is None,
-        (tests_total == 0) or (tests_passed >= tests_total),
+        (tests_total > 0) and (tests_passed >= tests_total),
     ]
     return sum(1 for g in gates if g), len(gates)
 

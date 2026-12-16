@@ -823,15 +823,8 @@ def run_model_panel_verification(
         dict.fromkeys(f["recommendation"] for f in combined_findings if f.get("recommendation"))
     )
 
-    det_hard_fail = (
-        (not det_checks["ast_syntax_valid"])
-        or (not det_checks["zero_dangerous_calls"])
-        or (not det_checks.get("mypy_passed", True))
-        or (not det_checks.get("fuzz_passed", True))
-        or (not det_checks.get("pytest_passed", True))
-        or (det_checks["runtime_error"] is not None)
-        or (det_checks["runtime_tests_passed"] < det_checks["runtime_tests_total"])
-    )
+    from .llm_verifier import evaluate_deterministic_hard_fail
+    det_hard_fail = evaluate_deterministic_hard_fail(det_checks)
     det_score = float(det_checks["deterministic_score"])
 
     llm_verified = len(succeeded_panelists) > 0

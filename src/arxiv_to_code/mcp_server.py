@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -31,7 +33,7 @@ from .rlvr_dapo_grpo import (
     export_rlvr_dapo_dataset as _export_rlvr_dapo_dataset_impl,
 )
 from .dynarot import DynaRotModelRouter
-from .evolve_engine import run_combined_shinka_openevolve
+from .evolve_engine import evaluate_python_candidate, run_combined_shinka_openevolve
 from .formal_papers_verifier import (
     FormalPapersHubIndex,
     resolve_formal_papers_root,
@@ -64,6 +66,8 @@ from .ollama_provisioner import (
 )
 from .panel_verifier import run_model_panel_verification as _run_model_panel_verification_impl
 from .python_code_generator import synthesize_production_python_code
+from .sandbox_runner import ensure_exec_allowed
+from .spec_extractor import extract_paper_specification
 from .swarm import run_langgraph_research_swarm
 
 # Ensure all logging goes strictly to stderr so MCP stdio JSON-RPC on stdout is never polluted
@@ -285,6 +289,23 @@ async def search_and_rank_arxiv_papers(
 # Tool 4: extract_document_langextract
 # =============================================================================
 
+_ARXIV_ID_CORE = r"(?:\d{4}\.\d{4,5}|[A-Za-z\-]+(?:\.[A-Za-z]{2})?/\d{7})(?:v\d+)?"
+_ARXIV_ID_INPUT_RE = re.compile(
+    rf"^(?:(?:arxiv:\s*)?{_ARXIV_ID_CORE}|https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf|e-print)/{_ARXIV_ID_CORE}(?:\.pdf)?)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_path_within_any(candidate_nc: str, roots_nc: List[str]) -> bool:
+    for root_nc in roots_nc:
+        try:
+            if os.path.commonpath([root_nc, candidate_nc]) == root_nc:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 @server.tool()
 async def extract_document_langextract(
     arxiv_id_or_path: str = "2603.02277",
@@ -300,26 +321,55 @@ async def extract_document_langextract(
     and optionally generates an interactive HTML visualization report.
     """
     try:
-        cand_path = Path(arxiv_id_or_path)
-        if cand_path.exists() and cand_path.is_file():
-            doc_text = extract_text_from_document_path(str(cand_path))
-            paper = {
-                "arxiv_id": cand_path.stem,
-                "title": f"Local Document: {cand_path.name}",
-                "published": "2026-01-01",
-                "published_year": 2026,
-                "url": f"file:///{cand_path.resolve().as_posix()}",
-                "pdf_url": "",
-                "authors": ["Local Document Author"],
-                "summary": doc_text[:4000],
-                "comments": "",
-            }
-        else:
-            clean_id = normalize_arxiv_id(arxiv_id_or_path)
+        raw_ref = (arxiv_id_or_path or "").strip()
+        if not raw_ref:
+            return json.dumps({"error": f"Paper or file not found: {arxiv_id_or_path}"}, indent=2)
+        if _ARXIV_ID_INPUT_RE.match(raw_ref):
+            clean_id = normalize_arxiv_id(raw_ref)
             fetched = fetch_paper_by_id(clean_id)
             if not fetched:
                 return json.dumps({"error": f"Paper or file not found: {arxiv_id_or_path}"}, indent=2)
             paper = fetched
+        else:
+            denied_payload = json.dumps(
+                {
+                    "error": (
+                        f"Access denied: local file '{arxiv_id_or_path}' is outside the allowed document root. "
+                        "Set ARXIV_TO_CODE_ALLOWED_DOC_ROOT to permit."
+                    ),
+                    "arxiv_id_or_path": arxiv_id_or_path,
+                },
+                indent=2,
+            )
+            if "\x00" in raw_ref:
+                return denied_payload
+            allowed_root_env = os.environ.get("ARXIV_TO_CODE_ALLOWED_DOC_ROOT", "").strip()
+            raw_roots = [Path(allowed_root_env).expanduser()] if allowed_root_env else [Path.cwd()]
+            resolved_roots_nc = [os.path.normcase(str(r.resolve())) for r in raw_roots]
+            lexical_roots_nc = [os.path.normcase(os.path.abspath(str(r))) for r in raw_roots] + resolved_roots_nc
+            expanded_cand = Path(raw_ref).expanduser()
+            lexical_cand_nc = os.path.normcase(os.path.abspath(str(expanded_cand)))
+            # Reject outside paths lexically BEFORE calling resolve()/exists() so symlinks/junctions
+            # outside the root and OS stat calls cannot act as a file-existence oracle.
+            if not _is_path_within_any(lexical_cand_nc, lexical_roots_nc):
+                return denied_payload
+            resolved_cand = expanded_cand.resolve(strict=False)
+            if not _is_path_within_any(os.path.normcase(str(resolved_cand)), resolved_roots_nc):
+                return denied_payload
+            if not (resolved_cand.exists() and resolved_cand.is_file()):
+                return json.dumps({"error": f"Paper or file not found: {arxiv_id_or_path}"}, indent=2)
+            doc_text = extract_text_from_document_path(str(resolved_cand))
+            paper = {
+                "arxiv_id": resolved_cand.stem,
+                "title": f"Local Document: {resolved_cand.name}",
+                "published": "2026-01-01",
+                "published_year": 2026,
+                "url": f"file:///{resolved_cand.as_posix()}",
+                "pdf_url": "",
+                "authors": ["Local Document Author"],
+                "summary": doc_text,
+                "comments": "",
+            }
 
         extractions, annotated_doc = extract_grounded_breakouts(
             paper,
@@ -385,10 +435,17 @@ async def generate_python_code_from_paper(
         rank_info = compute_article_rank(paper, extractions)
         paper["code_repo_url"] = rank_info.get("code_repo_url", paper.get("code_repo_url", ""))
 
+        if auto_repair:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                operation="MCP generate_python_code_from_paper(auto_repair=True)",
+            )
+        paper_spec = extract_paper_specification(paper, fetch_full_text=False)
         code_bundle = synthesize_production_python_code(
             paper,
             extractions,
             output_dir=output_dir.strip() or None,
+            spec=paper_spec,
         )
 
         router = DynaRotModelRouter()
@@ -428,11 +485,23 @@ async def generate_python_code_from_paper(
 
         verification_report = None
         if verify_llm or auto_repair:
-            cands = [(0.0, "synthesized", code_bundle["production_python_code"])]
+            base_m = evaluate_python_candidate(
+                code_bundle["production_python_code"],
+                candidate_id=f"mcp-synth-{clean_id}",
+            )
+            cands = [
+                (
+                    (1 if (base_m.error is None and base_m.tests_total > 0 and base_m.tests_passed >= base_m.tests_total) else 0, float(base_m.total_fitness)),
+                    "synthesized",
+                    code_bundle["production_python_code"],
+                )
+            ]
             if evolution_report is not None:
-                cands.append((float(evolution_report["champion_metrics"]["total_fitness"]), "evolved_champion", evolution_report["champion_candidate"]["source_code"]))
+                em = evolution_report["champion_metrics"]
+                cands.append(((1 if (em.get("error") is None and em.get("tests_total", 0) > 0 and em.get("tests_passed", 0) >= em.get("tests_total", 0)) else 0, float(em["total_fitness"])), "evolved_champion", evolution_report["champion_candidate"]["source_code"]))
             if rl_report is not None:
-                cands.append((float(rl_report["champion_metrics"]["total_fitness"]), "rl_dream_rsi_champion", rl_report["champion_candidate"]["source_code"]))
+                rm = rl_report["champion_metrics"]
+                cands.append(((1 if (rm.get("error") is None and rm.get("tests_total", 0) > 0 and rm.get("tests_passed", 0) >= rm.get("tests_total", 0)) else 0, float(rm["total_fitness"])), "rl_dream_rsi_champion", rl_report["champion_candidate"]["source_code"]))
             _, stage_label, target_code = max(cands, key=lambda x: x[0])
             ver_obj = _verify_generated_python_code_impl(
                 source_code=target_code,
@@ -622,6 +691,11 @@ async def verify_generated_python_code(
     the iterative Auto-Repair retry loop (`auto_repair=True`) until all gates pass.
     """
     try:
+        if auto_repair and enable_llm:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                operation="MCP verify_generated_python_code(auto_repair=True, enable_llm=True)",
+            )
         clean_id = normalize_arxiv_id(arxiv_id) or "2603.02277"
         paper = fetch_paper_by_id(clean_id)
         if not paper:
@@ -723,6 +797,11 @@ async def optimize_code_with_dream_rsi_rl(
     (Disabled, Random, Heuristic, NoLearning, DreamRSI_Learned) with explicit backend labeling.
     """
     try:
+        if use_llm_dreaming:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                operation="MCP optimize_code_with_dream_rsi_rl(use_llm_dreaming=True)",
+            )
         clean_id = normalize_arxiv_id(arxiv_id) or "2608.15888"
         if not python_source_code.strip():
             paper = fetch_paper_by_id(clean_id)
@@ -862,6 +941,11 @@ async def run_nextgen_rl_rsi_optimization(
     and optional DAPO / Dr. GRPO RLVR trajectory export.
     """
     try:
+        if use_llm_dreaming:
+            ensure_exec_allowed(
+                untrusted_llm=True,
+                operation="MCP run_nextgen_rl_rsi_optimization(use_llm_dreaming=True)",
+            )
         clean_id = normalize_arxiv_id(arxiv_id) or "2608.15888"
         if not python_source_code.strip():
             paper = fetch_paper_by_id(clean_id)
@@ -972,20 +1056,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     args = parser.parse_args(argv)
     if args.list_tools:
         tools_catalog = [
-            {"name": "arxiv_to_code_status", "description": arxiv_to_code_status.__doc__.strip()},
-            {"name": "dynarot_hardware_route_and_install", "description": dynarot_hardware_route_and_install.__doc__.strip()},
-            {"name": "search_and_rank_arxiv_papers", "description": search_and_rank_arxiv_papers.__doc__.strip()},
-            {"name": "extract_document_langextract", "description": extract_document_langextract.__doc__.strip()},
-            {"name": "generate_python_code_from_paper", "description": generate_python_code_from_paper.__doc__.strip()},
-            {"name": "evolve_python_code", "description": evolve_python_code.__doc__.strip()},
-            {"name": "audit_defense_coverage", "description": audit_defense_coverage.__doc__.strip()},
-            {"name": "run_langgraph_arxiv_to_code_swarm", "description": run_langgraph_arxiv_to_code_swarm.__doc__.strip()},
-            {"name": "verify_generated_python_code", "description": verify_generated_python_code.__doc__.strip()},
-            {"name": "optimize_code_with_dream_rsi_rl", "description": optimize_code_with_dream_rsi_rl.__doc__.strip()},
-            {"name": "provision_lean_and_formal_papers", "description": provision_lean_and_formal_papers.__doc__.strip()},
-            {"name": "autoresearch_paper_pipeline", "description": autoresearch_paper_pipeline.__doc__.strip()},
-            {"name": "run_nextgen_rl_rsi_optimization", "description": run_nextgen_rl_rsi_optimization.__doc__.strip()},
-            {"name": "export_rlvr_dapo_trajectories", "description": export_rlvr_dapo_trajectories.__doc__.strip()},
+            {"name": "arxiv_to_code_status", "description": (arxiv_to_code_status.__doc__ or "").strip()},
+            {"name": "dynarot_hardware_route_and_install", "description": (dynarot_hardware_route_and_install.__doc__ or "").strip()},
+            {"name": "search_and_rank_arxiv_papers", "description": (search_and_rank_arxiv_papers.__doc__ or "").strip()},
+            {"name": "extract_document_langextract", "description": (extract_document_langextract.__doc__ or "").strip()},
+            {"name": "generate_python_code_from_paper", "description": (generate_python_code_from_paper.__doc__ or "").strip()},
+            {"name": "evolve_python_code", "description": (evolve_python_code.__doc__ or "").strip()},
+            {"name": "audit_defense_coverage", "description": (audit_defense_coverage.__doc__ or "").strip()},
+            {"name": "run_langgraph_arxiv_to_code_swarm", "description": (run_langgraph_arxiv_to_code_swarm.__doc__ or "").strip()},
+            {"name": "verify_generated_python_code", "description": (verify_generated_python_code.__doc__ or "").strip()},
+            {"name": "optimize_code_with_dream_rsi_rl", "description": (optimize_code_with_dream_rsi_rl.__doc__ or "").strip()},
+            {"name": "provision_lean_and_formal_papers", "description": (provision_lean_and_formal_papers.__doc__ or "").strip()},
+            {"name": "autoresearch_paper_pipeline", "description": (autoresearch_paper_pipeline.__doc__ or "").strip()},
+            {"name": "run_nextgen_rl_rsi_optimization", "description": (run_nextgen_rl_rsi_optimization.__doc__ or "").strip()},
+            {"name": "export_rlvr_dapo_trajectories", "description": (export_rlvr_dapo_trajectories.__doc__ or "").strip()},
         ]
         print(json.dumps({"server": "arxiv-to-code", "total_tools": 14, "tools": tools_catalog}, indent=2))
         return

@@ -121,7 +121,9 @@ def test_synthetic_formal_papers_hub_integration(tmp_path: Path) -> None:
         formal_papers_dir=hub_root,
         run_lean_build=False,
     )
-    assert res["passed"] is True
+    assert res["status"] == "skipped_unverified"
+    assert res["passed"] is False
+    assert res["companion_spec"]["ast_coupling_passed"] is True
     assert res["script_checks"]["source_options_checked"] is True
     assert res["script_checks"]["lean_lint_checked"] is True
     assert res["hub_grounding"]["hub_available"] is True

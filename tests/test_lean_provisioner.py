@@ -74,6 +74,7 @@ def test_ensure_lean_installed_opt_out_and_ps1_non_modify_path(tmp_path: Path, m
     disabled_res = ensure_lean_installed(auto_install=True, elan_home=empty_home)
     assert disabled_res["action"] == "manual_install_required"
     monkeypatch.delenv("ARXIV_TO_CODE_DISABLE_LEAN_AUTOPROVISION", raising=False)
+    monkeypatch.delenv("ARXIV_TO_CODE_DISABLE_AUTOPROVISION", raising=False)
 
     captured_cmds: List[List[str]] = []
 

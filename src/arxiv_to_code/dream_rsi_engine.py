@@ -1306,6 +1306,7 @@ def run_dream_rsi_rl_optimization(
 
     try:
         active_seed_code = seed_python_code
+        active_seed_metrics: Optional[CandidateScoreMetrics] = None
         for c_idx in range(1, cycles + 1):
             tree, rollout_stats = TraceEnv.run_online_rollout(
                 seed_python_code=active_seed_code,
@@ -1320,6 +1321,7 @@ def run_dream_rsi_rl_optimization(
             )
             if baseline_seed_metrics is None:
                 baseline_seed_metrics = tree.nodes[tree.root_id].metrics
+                active_seed_metrics = baseline_seed_metrics
 
             pool.add_world(tree)
             cycle_best = tree.best_node()
@@ -1332,22 +1334,35 @@ def run_dream_rsi_rl_optimization(
             ):
                 best_overall_node = cycle_best
 
-            # Optional R^2 Flow + RSIPO skill extraction & Empirical Bayes calibration
+            # Enforce disjoint replay worlds and distinct RNG seed namespaces between
+            # reflection/dreaming (train split) and curation/benchmarking (val split).
+            if len(pool.worlds) >= 2:
+                train_worlds = list(pool.worlds[:-1])
+                val_worlds = list(pool.worlds[-1:])
+            else:
+                train_worlds = list(pool.worlds)
+                val_worlds = list(pool.worlds)
+            train_pool = ReplayWorldPool(train_worlds)
+            val_pool = ReplayWorldPool(val_worlds)
+            dream_seed = 10_000 + c_idx * 97
+            curation_seed = 50_000 + c_idx * 131
+
+            # Optional R^2 Flow + RSIPO skill extraction & Empirical Bayes calibration (train split only)
             skill_cycle_report: Optional[Dict[str, Any]] = None
             if enable_skill_coevolution:
                 skill_cycle_report = skill_library.extract_and_verify_from_worlds(
-                    worlds=pool.worlds,
+                    worlds=train_worlds,
                     seed_source_code=seed_python_code,
                     operator_registry=op_registry,
                     prior_tau2=current_policy.eb_prior_tau2,
                 )
                 skill_mining_history.append({"cycle": c_idx, **skill_cycle_report})
 
-            # Optional Experience-Handoff RL reflection & held-out curation gate
+            # Optional Experience-Handoff RL reflection (train split) & held-out curation gate (val split)
             handoff_cycle_report: Optional[Dict[str, Any]] = None
             if enable_experience_handoff:
                 det_cand_pb = TraceReflector.reflect_from_worlds(
-                    worlds=pool.worlds,
+                    worlds=train_worlds,
                     prior_playbook=playbook,
                     cycle_index=c_idx,
                     prior_tau2=current_policy.eb_prior_tau2,
@@ -1355,7 +1370,7 @@ def run_dream_rsi_rl_optimization(
                 pb_candidates = [det_cand_pb]
                 if use_llm_dreaming and llm_model_tag is not None:
                     llm_pb = TraceReflector.reflect_with_ollama(
-                        worlds=pool.worlds,
+                        worlds=train_worlds,
                         base_playbook=det_cand_pb,
                         known_operators=list(op_registry.keys()),
                         endpoint=endpoint,
@@ -1372,12 +1387,13 @@ def run_dream_rsi_rl_optimization(
                 def _eval_pb(
                     cand_pb: ExperienceHandoffPlaybook,
                     _eval_pol: DreamExplorationPolicy = eval_pol,
-                    _c_idx: int = c_idx,
+                    _val_pool: ReplayWorldPool = val_pool,
+                    _cur_seed: int = curation_seed,
                 ) -> float:
-                    return pool.evaluate_policy_offline(
+                    return _val_pool.evaluate_policy_offline(
                         _eval_pol,
                         budget=budget,
-                        seed=1000 + _c_idx * 19,
+                        seed=_cur_seed,
                         playbook=cand_pb,
                         skill_library=skill_library if enable_skill_coevolution else None,
                     )["replay_reward"]
@@ -1389,14 +1405,14 @@ def run_dream_rsi_rl_optimization(
                 )
                 playbook_curation_history.append({"cycle": c_idx, **handoff_cycle_report})
 
-            # Offline Dreaming over accumulated ReplayWorldPool
+            # Offline Dreaming over train replay-world pool with distinct seed namespace
             promoted_policy, dream_summary = DreamPolicyOptimizer.dream_and_promote(
                 incumbent=current_policy,
-                pool=pool,
+                pool=train_pool,
                 budget=budget,
                 cycle_index=c_idx,
                 dream_candidates=dream_candidates,
-                seed=1000,
+                seed=dream_seed,
                 use_llm_dreaming=bool(use_llm_dreaming and llm_model_tag is not None),
                 ollama_endpoint=endpoint,
                 llm_model_tag=llm_model_tag,
@@ -1428,9 +1444,14 @@ def run_dream_rsi_rl_optimization(
                 cycle_rec["skill_coevolution"] = skill_cycle_report
             cycle_history.append(cycle_rec)
             current_policy = promoted_policy
-            # Carry forward improved code only when valid
-            if cycle_best.metrics.error is None and cycle_best.metrics.tests_passed == cycle_best.metrics.tests_total:
+            # Carry forward improved code ONLY on non-regression against previous active seed
+            from .evolve_engine import should_promote_candidate
+            if (
+                active_seed_metrics is None
+                or should_promote_candidate(cycle_best.metrics, active_seed_metrics, strict=False)
+            ):
                 active_seed_code = cycle_best.source_code
+                active_seed_metrics = cycle_best.metrics
     finally:
         pbar.close()
 
@@ -1456,12 +1477,14 @@ def run_dream_rsi_rl_optimization(
         nextgen_policy_for_bench.enable_skill_coevolution = bool(enable_skill_coevolution)
 
     # Standardized 5-Baseline / 6-Policy Empirical Learning Superiority Proof (95% CIs)
+    # Uses disjoint validation world(s) and distinct seed namespace (90_000+) from dreaming/curation.
+    bench_pool = ReplayWorldPool(list(pool.worlds[-1:])) if len(pool.worlds) >= 2 else pool
     empirical_benchmark = run_dream_rsi_empirical_benchmark(
-        pool=pool,
+        pool=bench_pool,
         learned_policy=baseline_learned_policy if nextgen_active else current_policy,
         budget=budget,
         n_seeds=benchmark_seeds,
-        base_seed=1000,
+        base_seed=90_000,
         nextgen_policy=nextgen_policy_for_bench,
         playbook=playbook if enable_experience_handoff else None,
         skill_library=skill_library if enable_skill_coevolution else None,
