@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   rfchunt:
-    uses: oyesanyf/rfchunt/.github/workflows/rfchunt-reusable-audit.yml@main
+    uses: oyesanyf/rfchunt/.github/workflows/rfchunt-reusable-audit.yml@9e6abe1ef4483b1a3deeebd0628debc24352fb1d
     with:
       mode: ${{ inputs.mode || 'all-deep-audit' }}
       enable_poc: true
@@ -32,3 +32,4 @@ jobs:
       depth: 50
       fail_on_severity: ${{ inputs.fail_on_severity || 'none' }}
       offline: true
+      rfchunt_ref: 9e6abe1ef4483b1a3deeebd0628debc24352fb1d
