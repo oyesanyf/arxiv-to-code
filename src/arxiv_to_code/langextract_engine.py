@@ -73,7 +73,7 @@ def _detect_real_langextract_version() -> str:
         import importlib.metadata
         return importlib.metadata.version("langextract")
     except Exception:
-        return "1.7.1"
+        return "not_installed"
 
 
 class _LxCompatibleEngine:
@@ -932,7 +932,7 @@ def extract_text_from_document_path(file_path: str) -> str:
 def extract_with_google_langextract_llm(
     paper: Dict[str, Any],
     model_id: Optional[str] = None,
-    ollama_endpoint: str = "http://127.0.0.1:11434",
+    ollama_endpoint: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[AnnotatedDocument], str]:
     """
     Executes Google LangExtract's real LLM extraction pipeline (`langextract.extract(...)`)
@@ -958,6 +958,11 @@ def extract_with_google_langextract_llm(
         or os.environ.get("GEMINI_API_KEY", "").strip()
         or None
     )
+    resolved_endpoint = (
+        (ollama_endpoint or "").strip()
+        or os.environ.get("LOCAL_OLLAMA_ENDPOINT", "").strip()
+        or "http://127.0.0.1:11434"
+    )
     resolved_model = (model_id or "").strip()
     # Prefer local open-weight Ollama models (no Gemini API key needed!) unless model_id explicitly requests Gemini
     is_gemini = resolved_model.lower().startswith("gemini")
@@ -972,7 +977,7 @@ def extract_with_google_langextract_llm(
             size_glm_by_hardware,
         )
 
-        online, installed = probe_ollama_models(endpoint=ollama_endpoint)
+        online, installed = probe_ollama_models(endpoint=resolved_endpoint)
         if not online:
             if api_key is not None:
                 is_gemini = True
@@ -994,7 +999,7 @@ def extract_with_google_langextract_llm(
                     f"no_chat_completion_model_installed_in_ollama:run_ollama_pull_{ideal_glm}",
                 )
             resolved_model = chosen
-            model_url = ollama_endpoint
+            model_url = resolved_endpoint
 
     examples = [
         ExampleData(
@@ -1037,7 +1042,7 @@ def extract_with_google_langextract_llm(
 
                 kwargs["model"] = OllamaLanguageModel(
                     model_id=resolved_model,
-                    model_url=model_url or ollama_endpoint,
+                    model_url=model_url or resolved_endpoint,
                     format_type=FormatType.JSON,
                     timeout=45,
                 )

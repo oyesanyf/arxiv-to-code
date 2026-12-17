@@ -243,12 +243,13 @@ def ensure_lean_installed(
     elan_home: Optional[Path] = None,
     install_timeout_sec: int = 300,
     force_install: bool = False,
+    cwd: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """
     Ensures Lean 4 (`elan`, `lean`, `lake`) is provisioned non-interactively without
     modifying the Windows Registry or persistent User/System `PATH`.
     """
-    existing = get_lean_versions(elan_home=elan_home)
+    existing = get_lean_versions(elan_home=elan_home, cwd=cwd)
     if existing["installed"] and not force_install:
         return {
             **existing,
@@ -289,7 +290,7 @@ def ensure_lean_installed(
         tmp_path = Path(tmpdir)
         try:
             if system == "Windows":
-                ps_exe = shutil.which("powershell.exe") or shutil.which("powershell")
+                ps_exe = shutil.which("powershell.exe") or shutil.which("powershell") or shutil.which("pwsh")
                 ps1_succeeded = False
                 if ps_exe:
                     try:
@@ -374,7 +375,7 @@ def ensure_lean_installed(
         except Exception as exc:
             installer_tail = f"{type(exc).__name__}: {str(exc)[:220]}"
 
-    verified = get_lean_versions(elan_home=resolved_home)
+    verified = get_lean_versions(elan_home=resolved_home, cwd=cwd)
     return {
         **verified,
         "action": action_taken if verified["installed"] else "install_failed",
@@ -568,7 +569,7 @@ def hydrate_formal_papers_cache(
             ),
         }
 
-    lean_info = get_lean_versions(elan_home=elan_home)
+    lean_info = get_lean_versions(elan_home=elan_home, cwd=pkg_root if pkg_root.is_dir() else None)
     if not lean_info["installed"]:
         return {
             "hydrated": False,

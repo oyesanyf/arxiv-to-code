@@ -157,7 +157,7 @@ def test_hydrate_formal_papers_cache_low_ram_guard_and_bounds(tmp_path: Path, mo
     monkeypatch.setattr("arxiv_to_code.lean_provisioner.detect_live_hardware", lambda: ok_hw)
     monkeypatch.setattr(
         "arxiv_to_code.lean_provisioner.get_lean_versions",
-        lambda elan_home=None: {
+        lambda elan_home=None, cwd=None: {
             "installed": True,
             "binaries": {"elan": "elan", "lean": "lean", "lake": "lake"},
             "versions": {"elan": "4.5.0", "lean": "4.36.0", "lake": "5.0.0"},

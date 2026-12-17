@@ -1036,15 +1036,18 @@ def _propose_strategy_with_local_ollama(
         f"Current best strategy:\n{best_strategy.to_json(indent=None)}\n"
         f"Lowest-scoring paper diagnostics:\n{json.dumps(low_papers)}\n"
     )
-    body = json.dumps(
-        {
-            "model": chosen,
-            "prompt": prompt,
-            "format": "json",
-            "stream": False,
-            "options": {"temperature": 0.35, "num_predict": 700},
-        }
-    ).encode("utf-8")
+    body_obj: Dict[str, Any] = {
+        "model": chosen,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.35, "num_predict": 700},
+    }
+    chosen_lc = chosen.lower()
+    if any(k in chosen_lc for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")):
+        body_obj["think"] = False
+    if not any(k in chosen_lc for k in ("gemma-4", "gemma4")):
+        body_obj["format"] = "json"
+    body = json.dumps(body_obj).encode("utf-8")
 
     req = urllib.request.Request(
         f"{ollama_endpoint.rstrip('/')}/api/generate",
@@ -1058,7 +1061,11 @@ def _propose_strategy_with_local_ollama(
         with opener.open(req, timeout=eff_timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         raw_text = str(payload.get("response", "")).strip()
-        parsed = json.loads(raw_text)
+        from .spec_extractor import _parse_strict_json_object
+
+        parsed = _parse_strict_json_object(raw_text)
+        if parsed is None:
+            raise ValueError("autoresearch_ollama_invalid_json")
         strat_dict = parsed.get("strategy", parsed)
         hypothesis = str(parsed.get("hypothesis", f"Ollama {chosen} strategy proposal"))[:180]
         cand = PaperPipelineStrategy.from_dict(strat_dict)

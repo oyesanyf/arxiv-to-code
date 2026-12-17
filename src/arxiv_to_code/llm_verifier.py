@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import string
 import subprocess
 import sys
@@ -460,8 +461,15 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
             }
         )
 
-    # 2. Run external `ruff check` if installed
+    # 2. Run external `ruff check` if installed (Python module or standalone binary on PATH)
+    ruff_cmd_prefix: Optional[List[str]] = None
     if importlib.util.find_spec("ruff") is not None:
+        ruff_cmd_prefix = [sys.executable, "-m", "ruff"]
+    else:
+        ruff_bin = shutil.which("ruff")
+        if ruff_bin:
+            ruff_cmd_prefix = [ruff_bin]
+    if ruff_cmd_prefix is not None:
         engines_used.append("ruff")
         creationflags = _WIN_CREATE_NO_WINDOW
         with tempfile.TemporaryDirectory(prefix="arxiv_lint_") as tmpdir:
@@ -470,9 +478,7 @@ def run_static_code_linters(source_code: str) -> Dict[str, Any]:
             try:
                 proc = subprocess.run(
                     [
-                        sys.executable,
-                        "-m",
-                        "ruff",
+                        *ruff_cmd_prefix,
                         "check",
                         "--output-format",
                         "json",
@@ -878,7 +884,14 @@ def run_mypy_type_checker(
     Executes strict static type checking (`python -m mypy --strict --ignore-missing-imports`)
     against generated Python code in an isolated temporary directory with scrubbed env.
     """
-    if importlib.util.find_spec("mypy") is None:
+    mypy_cmd_prefix: Optional[List[str]] = None
+    if importlib.util.find_spec("mypy") is not None:
+        mypy_cmd_prefix = [sys.executable, "-m", "mypy"]
+    else:
+        mypy_bin = shutil.which("mypy")
+        if mypy_bin:
+            mypy_cmd_prefix = [mypy_bin]
+    if mypy_cmd_prefix is None:
         return _builtin_ast_strict_type_check(source_code)
 
     creationflags = _WIN_CREATE_NO_WINDOW
@@ -890,9 +903,7 @@ def run_mypy_type_checker(
         try:
             proc = subprocess.run(
                 [
-                    sys.executable,
-                    "-m",
-                    "mypy",
+                    *mypy_cmd_prefix,
                     "--strict",
                     "--ignore-missing-imports",
                     "--no-error-summary",

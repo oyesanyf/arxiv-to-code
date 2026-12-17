@@ -83,28 +83,28 @@ from .rlvr_dapo_grpo import DAPOConfig, export_rlvr_dapo_dataset
 
 def detect_dream_rsi_backend() -> Dict[str, Any]:
     """
-    Explicitly inspects whether the external `google-research/dream-rsi` package
-    (`dream_rsi`) is installed and labels the active execution backend so native
-    replay-world metrics are never misreported as official external package runs.
+    Reports the active Dream-RSI execution backend accurately.
+
+    Note: `dream_rsi_engine` executes ArXiv-to-Code's native Python Replay World engine
+    even if the external `google-research/dream-rsi` package (`dream_rsi`) happens to be
+    installed, so `environment_backend` always reflects the actual native engine rather
+    than claiming an external package run.
     """
     spec = importlib.util.find_spec("dream_rsi")
-    if spec is not None:
-        return {
-            "environment_backend": "official_google_research_dream_rsi",
-            "is_official_external_package": True,
-            "package_origin": str(spec.origin or "installed"),
-            "reference_paper": "arXiv:2609.14858 (Dream-RSI: Recursive Self-Improvement through Evolving Worlds)",
-            "reference_repo": "https://github.com/google-research/dream-rsi",
-            "fidelity_note": "Official external `dream_rsi` package detected in Python environment.",
-        }
+    ext_installed = spec is not None
     return {
         "environment_backend": "native_dream_rsi_replay_world_model",
         "is_official_external_package": False,
+        "external_package_installed": ext_installed,
+        "external_package_origin": str(spec.origin or "installed") if spec is not None else None,
         "package_origin": "arxiv_to_code.dream_rsi_engine",
         "reference_paper": "arXiv:2609.14858 (Dream-RSI: Recursive Self-Improvement through Evolving Worlds)",
         "reference_repo": "https://github.com/google-research/dream-rsi",
         "fidelity_note": (
             "Executed on ArXiv-to-Code's native Python Dream-RSI Replay World engine over real "
+            "Python code execution traces (external `dream_rsi` package is installed but not invoked)."
+            if ext_installed
+            else "Executed on ArXiv-to-Code's native Python Dream-RSI Replay World engine over real "
             "Python code execution traces (not the external `google-research/dream-rsi` package)."
         ),
     }

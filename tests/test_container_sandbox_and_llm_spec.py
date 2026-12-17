@@ -805,3 +805,94 @@ def test_ollama_gemma4_think_false_no_json_format_and_400_retry() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_tool_wiring_audit_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import builtins
+    import importlib.metadata
+    import importlib.machinery
+    import importlib.util
+    import shutil
+
+    from arxiv_to_code import dream_rsi_engine, langextract_engine, lean_provisioner, llm_verifier, mcp_server
+
+    # 1. dream_rsi_engine never claims official external backend when dream_rsi is merely installed
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: importlib.machinery.ModuleSpec("dream_rsi", None) if name == "dream_rsi" else real_find_spec(name, *a, **kw),
+    )
+    be = dream_rsi_engine.detect_dream_rsi_backend()
+    assert be["environment_backend"] == "native_dream_rsi_replay_world_model"
+    assert be["is_official_external_package"] is False
+    assert be["external_package_installed"] is True
+
+    # 2. _detect_real_langextract_version reports "not_installed" (not fake "1.7.1") when missing
+    def _no_lx(pkg: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(pkg)
+
+    monkeypatch.setattr(importlib.metadata, "version", _no_lx)
+    assert langextract_engine._detect_real_langextract_version() == "not_installed"
+
+    # 3. _LazyMCPServerRegistry.run fails loudly when mcp SDK is absent
+    real_import = builtins.__import__
+
+    def _block_mcp(name: str, *a: Any, **kw: Any) -> Any:
+        if name.startswith("mcp.") or name == "mcp":
+            raise ImportError("blocked for test")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _block_mcp)
+    reg = mcp_server._LazyMCPServerRegistry("test-srv")
+    with pytest.raises(RuntimeError, match="mcp"):
+        reg.run(transport="stdio")
+    monkeypatch.setattr(builtins, "__import__", real_import)
+
+    # 4. ensure_lean_installed and hydrate_formal_papers_cache forward cwd to get_lean_versions
+    seen_cwds: List[Any] = []
+    pkg_dir = tmp_path / "lean_pkg"
+    pkg_dir.mkdir()
+
+    def _fake_glv(*_a: Any, **kw: Any) -> Dict[str, Any]:
+        seen_cwds.append(kw.get("cwd"))
+        return {"installed": False, "elan_home": str(tmp_path), "binaries": {}, "versions": {}, "exit_codes": {}}
+
+    monkeypatch.setattr(lean_provisioner, "get_lean_versions", _fake_glv)
+    lean_provisioner.ensure_lean_installed(auto_install=False, cwd=pkg_dir)
+    lean_provisioner.hydrate_formal_papers_cache(pkg_dir)
+    assert seen_cwds == [pkg_dir, pkg_dir]
+
+    # 5. export_rlvr_dapo_trajectories enforces ALLOWED_DOC_ROOT / ALLOWED_OUTPUT_ROOT when set
+    allowed_in = tmp_path / "in_ok"
+    allowed_out = tmp_path / "out_ok"
+    allowed_in.mkdir()
+    allowed_out.mkdir()
+    monkeypatch.setenv("ARXIV_TO_CODE_ALLOWED_DOC_ROOT", str(allowed_in))
+    monkeypatch.setenv("ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT", str(allowed_out))
+    bad_in = json.loads(
+        asyncio.run(mcp_server.export_rlvr_dapo_trajectories(str(tmp_path / "outside.jsonl"), str(allowed_out / "o.jsonl")))
+    )
+    assert "Access denied" in bad_in["error"]
+    bad_out = json.loads(
+        asyncio.run(mcp_server.export_rlvr_dapo_trajectories(str(allowed_in / "i.jsonl"), str(tmp_path / "outside_o.jsonl")))
+    )
+    assert "Access denied" in bad_out["error"]
+    monkeypatch.delenv("ARXIV_TO_CODE_ALLOWED_DOC_ROOT", raising=False)
+    monkeypatch.delenv("ARXIV_TO_CODE_ALLOWED_OUTPUT_ROOT", raising=False)
+
+    # 6. llm_verifier detects standalone ruff/mypy binaries via shutil.which when find_spec is None
+    invoked: List[List[str]] = []
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **kw: None if name in ("ruff", "mypy") else real_find_spec(name, *a, **kw))
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/bin/{name}" if name in ("ruff", "mypy") else None)
+
+    def _fake_subproc(cmd: List[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        invoked.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]" if "ruff" in cmd[0] else "", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_subproc)
+    llm_verifier.run_static_code_linters("x: int = 1\n")
+    llm_verifier.run_mypy_type_checker("x: int = 1\n")
+    assert any(c[0] == "/fake/bin/ruff" for c in invoked)
+    assert any(c[0] == "/fake/bin/mypy" for c in invoked)
