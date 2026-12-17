@@ -773,10 +773,14 @@ def run_model_panel_verification(
             "model": clean_judge,
             "prompt": judge_prompt,
             "stream": False,
-            "format": "json",
             "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
         }
-        if any(k in clean_judge.lower() for k in ("deepseek-r1", "qwq", "glm-4.7")):
+        if not any(k in clean_judge.lower() for k in ("gemma-4", "gemma4")):
+            judge_body_obj["format"] = "json"
+        if any(
+            k in clean_judge.lower()
+            for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+        ):
             judge_body_obj["think"] = False
         judge_body = json.dumps(judge_body_obj).encode("utf-8")
         try:

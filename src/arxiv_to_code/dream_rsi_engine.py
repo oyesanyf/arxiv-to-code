@@ -870,7 +870,10 @@ class DreamPolicyOptimizer:
         policy, strictly clamped via `DreamExplorationPolicy.clamp_safe()`.
         """
         clean_model = sanitize_model_tag(model_tag)
-        is_reasoning = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
+        is_reasoning = any(
+            k in clean_model.lower()
+            for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+        )
         world_summaries = []
         for w in pool.worlds[-4:]:
             best = w.best_node()
@@ -897,9 +900,10 @@ class DreamPolicyOptimizer:
             "model": clean_model,
             "prompt": prompt,
             "stream": False,
-            "format": "json",
             "options": {"temperature": 0.25, "num_predict": 400, "num_ctx": 4096},
         }
+        if not any(k in clean_model.lower() for k in ("gemma-4", "gemma4")):
+            body_obj["format"] = "json"
         if is_reasoning:
             body_obj["think"] = False
 

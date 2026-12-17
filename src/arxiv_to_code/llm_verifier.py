@@ -1964,25 +1964,30 @@ def _invoke_ollama_llm_judge(
     Returns `(parsed_dict_or_None, status_code, raw_excerpt)`.
     """
     clean_model = sanitize_model_tag(model_tag)
-    is_reasoning_model = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
+    is_reasoning_model = any(
+        k in clean_model.lower()
+        for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+    )
     opener = build_no_proxy_opener()
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "ArxivToCode-LLMVerifier/1.0",
     }
 
+    use_json_format = not any(k in clean_model.lower() for k in ("gemma-4", "gemma4"))
     gen_url = f"{endpoint.rstrip('/')}/api/generate"
     gen_body_obj: Dict[str, Any] = {
         "model": clean_model,
         "prompt": prompt,
         "stream": False,
-        "format": "json",
         "options": {
             "temperature": 0.1,
             "num_predict": 1000 if is_reasoning_model else 700,
             "num_ctx": 8192,
         },
     }
+    if use_json_format:
+        gen_body_obj["format"] = "json"
     if is_reasoning_model:
         # Disable multi-thousand-token hidden reasoning when strict JSON output is requested (Ollama >= 0.9)
         gen_body_obj["think"] = False
@@ -2003,15 +2008,15 @@ def _invoke_ollama_llm_judge(
         if exc.code == 400:
             # Try /api/chat fallback for chat-only Ollama templates (and without `think` for older Ollama)
             chat_url = f"{endpoint.rstrip('/')}/api/chat"
-            chat_payload = json.dumps(
-                {
-                    "model": clean_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "stream": False,
-                    "format": "json",
-                    "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
-                }
-            ).encode("utf-8")
+            chat_body_obj: Dict[str, Any] = {
+                "model": clean_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "options": {"temperature": 0.1, "num_predict": 900, "num_ctx": 8192},
+            }
+            if use_json_format:
+                chat_body_obj["format"] = "json"
+            chat_payload = json.dumps(chat_body_obj).encode("utf-8")
             try:
                 chat_req = urllib.request.Request(chat_url, data=chat_payload, method="POST", headers=headers)
                 with opener.open(chat_req, timeout=timeout_sec) as resp:

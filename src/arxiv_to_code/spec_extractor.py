@@ -1176,7 +1176,13 @@ def _invoke_ollama_spec_json(
         return None, "ollama_invalid_endpoint"
 
     clean_model = sanitize_model_tag(model_tag)
-    is_reasoning = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
+    is_reasoning = any(
+        k in clean_model.lower()
+        for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+    )
+    # Ollama's GBNF `"format": "json"` sampler can stall at 0 tokens on Gemma-4's 262k vocab;
+    # `_parse_strict_json_object()` extracts fenced/raw JSON reliably without grammar forcing.
+    use_json_format = not any(k in clean_model.lower() for k in ("gemma-4", "gemma4"))
     opener = build_no_proxy_opener()
     headers = {
         "Content-Type": "application/json",
@@ -1187,16 +1193,17 @@ def _invoke_ollama_spec_json(
     num_ctx = min(12288, max(4096, (len(prompt) // 3) + eff_predict + 400))
     num_predict = eff_predict
 
-    def _call_chat() -> Tuple[Optional[Dict[str, Any]], str]:
+    def _call_chat(include_think: bool = is_reasoning) -> Tuple[Optional[Dict[str, Any]], str]:
         chat_url = f"{base_ep}/api/chat"
         chat_body: Dict[str, Any] = {
             "model": clean_model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "format": "json",
             "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": num_ctx},
         }
-        if is_reasoning:
+        if use_json_format:
+            chat_body["format"] = "json"
+        if include_think:
             chat_body["think"] = False
         try:
             chat_req = urllib.request.Request(
@@ -1216,6 +1223,8 @@ def _invoke_ollama_spec_json(
         except TimeoutError:
             return None, "ollama_timeout"
         except urllib.error.HTTPError as exc:
+            if exc.code == 400 and include_think:
+                return _call_chat(include_think=False)
             return None, f"ollama_chat_http_{exc.code}"
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
@@ -1229,9 +1238,10 @@ def _invoke_ollama_spec_json(
         "model": clean_model,
         "prompt": prompt,
         "stream": False,
-        "format": "json",
         "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": num_ctx},
     }
+    if use_json_format:
+        gen_body["format"] = "json"
     if is_reasoning:
         gen_body["think"] = False
 
@@ -1255,6 +1265,25 @@ def _invoke_ollama_spec_json(
         return parsed, "ok"
     except urllib.error.HTTPError as exc:
         if exc.code == 400:
+            if is_reasoning:
+                gen_body.pop("think", None)
+                try:
+                    retry_req = urllib.request.Request(
+                        gen_url,
+                        data=json.dumps(gen_body).encode("utf-8"),
+                        method="POST",
+                        headers=headers,
+                    )
+                    with opener.open(retry_req, timeout=max(1.0, float(timeout_sec))) as resp:
+                        if resp.status == 200:
+                            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                            raw = str(body.get("response", "")).strip()
+                            parsed = _parse_strict_json_object(raw) if raw else None
+                            if parsed is not None:
+                                return parsed, "ok"
+                except Exception:
+                    pass
+                return _call_chat(include_think=False)
             return _call_chat()
         return None, f"ollama_http_{exc.code}"
     except TimeoutError:

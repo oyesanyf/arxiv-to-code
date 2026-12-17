@@ -743,3 +743,65 @@ def test_get_lean_versions_forwards_cwd(tmp_path: Path, monkeypatch: pytest.Monk
     info = get_lean_versions(elan_home=tmp_path / "elan", cwd=proj)
     assert info["installed"] is True
     assert observed_cwds == [str(proj.resolve())] * 3
+
+
+def test_ollama_gemma4_think_false_no_json_format_and_400_retry() -> None:
+    import http.server
+    import threading
+
+    seen_bodies: List[Dict[str, Any]] = []
+    reject_think = {"enabled": False}
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_bodies.append(payload)
+            if reject_think["enabled"] and "think" in payload:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"does not support thinking"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if self.path.endswith("/api/chat"):
+                resp = {"message": {"content": '```json\n{"ok": "chat"}\n```'}}
+            else:
+                resp = {"response": '```json\n{"ok": "gen"}\n```'}
+            self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        ep = f"http://127.0.0.1:{port}"
+        from arxiv_to_code.spec_extractor import _invoke_ollama_spec_json
+
+        # 1. Gemma-4: think=False, NO format="json" (avoids Ollama GBNF stall on 262k vocab)
+        parsed, status = _invoke_ollama_spec_json(ep, "hf.co/OBLITERATUS/Gemma-4-12B-OBLITERATED:Q4_K_M", "hi", timeout_sec=5)
+        assert status == "ok" and parsed == {"ok": "gen"}
+        assert seen_bodies[-1].get("think") is False
+        assert "format" not in seen_bodies[-1]
+
+        # 2. Standard qwen2.5: keeps format="json", omits think
+        parsed2, status2 = _invoke_ollama_spec_json(ep, "qwen2.5:7b", "hi", timeout_sec=5)
+        assert status2 == "ok" and parsed2 == {"ok": "gen"}
+        assert "think" not in seen_bodies[-1]
+        assert seen_bodies[-1].get("format") == "json"
+
+        # 3. Reasoning model where Ollama rejects think=False with HTTP 400 -> retries without think
+        reject_think["enabled"] = True
+        before = len(seen_bodies)
+        parsed3, status3 = _invoke_ollama_spec_json(ep, "qwen3:8b", "hi", timeout_sec=5)
+        assert status3 == "ok" and parsed3 == {"ok": "gen"}
+        assert len(seen_bodies) - before == 2
+        assert seen_bodies[before].get("think") is False
+        assert "think" not in seen_bodies[before + 1]
+    finally:
+        srv.shutdown()
+        srv.server_close()

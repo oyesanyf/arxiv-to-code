@@ -702,7 +702,10 @@ def request_ollama_code_patch(
     """
     clean_model = sanitize_model_tag(model_tag)
     prompt = _build_ollama_repair_prompt(source_code, defect_block, paper)
-    is_reasoning_model = any(k in clean_model.lower() for k in ("deepseek-r1", "qwq", "glm-4.7"))
+    is_reasoning_model = any(
+        k in clean_model.lower()
+        for k in ("deepseek-r1", "qwq", "glm-4.5", "glm-4.6", "glm-4.7", "gemma-4", "gemma4", "qwen3", "gpt-oss")
+    )
     opener = build_no_proxy_opener()
     headers = {
         "Content-Type": "application/json",
