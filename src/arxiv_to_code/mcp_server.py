@@ -19,7 +19,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from .autoresearch_engine import run_autoresearch_paper_pipeline as _run_autoresearch_paper_pipeline_impl
 from .code_repair import auto_repair_generated_code as _auto_repair_generated_code_impl
@@ -97,8 +97,8 @@ class _LazyMCPServerRegistry:
 
         return decorator
 
-    def run(self, transport: str = "stdio") -> None:
-        real_server = None
+    def run(self, transport: Literal["stdio", "sse", "streamable-http"] = "stdio") -> None:
+        real_server: Any = None
         try:
             from mcp.server.mcpserver import MCPServer as _RealMCPServer  # type: ignore
 
