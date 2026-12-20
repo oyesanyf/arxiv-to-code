@@ -64,3 +64,16 @@ jobs:
         run: |
           (cd formal/lean4 && lake --version && lake build && lake env leanchecker NextGenRLInvariants)
           python3 scripts/check_lean_axioms.py --project-dir formal/lean4 --lib NextGenRLInvariants --modules NextGenRLInvariants
+
+  rust-verifier-engine:
+    name: Pure-Rust Multi-Prover Verification Engine (Zero-Dep)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Rust Verification Engine Unit & Conformance Tests
+        run: |
+          cargo test --manifest-path rust/arxiv-verifier-engine/Cargo.toml
+          cargo build --release --manifest-path rust/arxiv-verifier-engine/Cargo.toml
+          ./rust/arxiv-verifier-engine/target/release/arxiv-verifier-engine status
