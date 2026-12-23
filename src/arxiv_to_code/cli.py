@@ -7,7 +7,7 @@ Every operation in the repository (arXiv search, Google LangExtract document ext
 HTML visualization, Paper-to-Python code generation, ModelFusion DynaRot hardware sizing,
 automatic Ollama model installation, combined ShinkaEvolve + OpenEvolve evolutionary search,
 4-Arm LangGraph swarm, multi-target defense coverage audit, MCP server startup, MCP tool
-catalog listing, 8-step self-test, and pytest execution) is controlled directly via flags
+catalog listing, 10-step self-test, and pytest execution) is controlled directly via flags
 on `python arixv_to_code.py`.
 """
 
@@ -95,7 +95,7 @@ COMBINED SHINKAEVOLVE + OPENEVOLVE PAIRING MODES (--evolve / --evolves)
 ================================================================================
 EXECUTABLE CLI EXAMPLES (ALL FLAGS VIA python arixv_to_code.py)
 ================================================================================
-  # 1. Run 8-step automated end-to-end self-test suite
+  # 1. Run 10-step automated end-to-end self-test suite
   python arixv_to_code.py --test
 
   # 2. Run full Pytest suite directly via flag
@@ -135,7 +135,10 @@ EXECUTABLE CLI EXAMPLES (ALL FLAGS VIA python arixv_to_code.py)
   # 13. Run Autonomous Research Loop (--autoresearch) over upstream grounding, ranking & synthesis
   python arixv_to_code.py --autoresearch --autoresearch-iters 6 --autoresearch-budget-secs 60 --autoresearch-out ./generated/autoresearch
 
-  # 14. List all 14 registered MCP tools or start the stdio JSON-RPC MCP server
+  # 14. Run 8-ecosystem multi-prover formal verification (or pure-Rust verifier engine)
+  python arixv_to_code.py --arxiv-id 2608.15888 --verify-formal --formal-profile all --use-rust-verifier
+
+  # 15. List all 16 registered MCP tools or start the stdio JSON-RPC MCP server
   python arixv_to_code.py --list-tools
   python arixv_to_code.py --mcp
 """
